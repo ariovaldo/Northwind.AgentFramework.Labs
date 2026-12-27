@@ -35,6 +35,15 @@ public class CompositionTests
         Assert.Contains("Foundry", error.Message);
     }
 
+    [Theory]
+    [InlineData("Ollama", "HistoryStrategy", "Unknown")]
+    [InlineData("Foundry", "MaxMessages", "0")]
+    public async Task RejectsInvalidConversationSettingsAtStartup(string provider, string key, string value)
+    {
+        var error = await InvalidSettingsAsync($"AI:{provider}:Conversation:{key}", value);
+        Assert.Contains($"{provider}:Conversation", error.Message);
+    }
+
     [Fact]
     public async Task ExposesOpenApiAndIsolatesAgentScopes()
     {

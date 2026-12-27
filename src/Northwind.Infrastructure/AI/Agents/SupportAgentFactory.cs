@@ -1,5 +1,6 @@
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Northwind.Infrastructure.AI.Configuration;
 using Northwind.Infrastructure.AI.Instructions;
 using Northwind.Infrastructure.AI.Tools;
 
@@ -7,19 +8,33 @@ namespace Northwind.Infrastructure.AI.Agents;
 
 public sealed class SupportAgentFactory(
     IChatClient chatClient,
-    OrderTools orderTools)
+    OrderTools orderTools,
+    ConversationOptions settings)
 {
     public AIAgent CreateCustomerSupportAgent(string name = "CustomerSupportAgent")
     {
-        return chatClient.AsAIAgent(
-            name: name,
-            description: "Helps customers with order-related questions.",
-            instructions: CustomerSupportInstructions.Default,
-            tools:
-            [
-                AIFunctionFactory.Create(orderTools.GetOrderStatusAsync),
-                AIFunctionFactory.Create(orderTools.GetRequestedDeliveryDateAsync),
-                AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync)
-            ]);
+        return chatClient.AsAIAgent(new ChatClientAgentOptions
+        {
+            Name = name,
+            Description = "Helps customers with order-related questions.",
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(new InMemoryChatHistoryProviderOptions
+            {
+#pragma warning disable MEAI001 // Both native history reducers are experimental in Microsoft.Extensions.AI 10.11.1.
+                ChatReducer = settings.HistoryStrategy == "Summarization"
+                    ? new SummarizingChatReducer(chatClient, settings.MaxMessages, threshold: 0)
+                    : new MessageCountingChatReducer(settings.MaxMessages)
+#pragma warning restore MEAI001
+            }),
+            ChatOptions = new ChatOptions
+            {
+                Instructions = CustomerSupportInstructions.Default,
+                Tools =
+                [
+                    AIFunctionFactory.Create(orderTools.GetOrderStatusAsync),
+                    AIFunctionFactory.Create(orderTools.GetRequestedDeliveryDateAsync),
+                    AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync)
+                ]
+            }
+        });
     }
 }

@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Caching.Memory;
+using Northwind.Infrastructure.AI.Configuration;
 using Northwind.Application.Orders;
 using Northwind.Domain.Orders;
 using Northwind.Infrastructure.AI.Agents;
@@ -9,6 +11,9 @@ using Northwind.Infrastructure.Data.Seed;
 
 public class AgentTests
 {
+    internal static ConversationOptions Conversation(string strategy = "SlidingWindow", int maxMessages = 10)
+        => new() { HistoryStrategy = strategy, MaxMessages = maxMessages };
+
     internal sealed class Repository : IOrderRepository
     {
         public int Reads { get; private set; }
@@ -43,9 +48,11 @@ public class AgentTests
             Assert.Equal("Shipped", json.GetProperty("status").GetString());
             return new(ChatRole.Assistant, "Ready");
         });
-        var factory = new SupportAgentFactory(client, tools);
+        var factory = new SupportAgentFactory(client, tools, Conversation());
         Assert.Equal("CustomerSupportAgent", factory.CreateCustomerSupportAgent().Name);
-        Assert.Equal("Ready", await new OllamaCustomerSupportAgent(factory).AskAsync("Details of order 10248"));
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
+        Assert.Equal("Ready", (await agent.AskAsync("Details of order 10248"))!.Answer);
         Assert.Equal(2, calls);
         Assert.Equal(1, repository.Reads);
     }
@@ -79,7 +86,7 @@ public class AgentTests
         using var client = new OllamaSharp.OllamaApiClient(http,
             Environment.GetEnvironmentVariable("AI__Ollama__ModelName") ?? "qwen3.5:2b");
         using var timeout = new CancellationTokenSource(http.Timeout * 3);
-        var agent = new SupportAgentFactory(client, tools).CreateCustomerSupportAgent();
+        var agent = new SupportAgentFactory(client, tools, Conversation()).CreateCustomerSupportAgent();
         var response = await agent.RunAsync("What is the status of order 10248?", cancellationToken: timeout.Token);
         Assert.True(repository.Reads > 0);
         Assert.Contains("shipped", response.Text, StringComparison.OrdinalIgnoreCase);

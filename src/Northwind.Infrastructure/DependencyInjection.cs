@@ -51,8 +51,25 @@ public static class DependencyInjection
             sp.GetRequiredService<HttpClient>(),
             sp.GetRequiredService<IOptions<OllamaOptions>>().Value.ModelName));
 
+        foreach (var provider in new[] { OllamaOptions.SectionName, FoundryOptions.SectionName })
+        {
+            services.AddOptions<ConversationOptions>(provider)
+                .Configure(o => o.HistoryStrategy = provider == OllamaOptions.SectionName
+                    ? "SlidingWindow" : "Summarization")
+                .Bind(configuration.GetSection($"{provider}:Conversation"))
+                .Validate(o => o.HistoryStrategy is "SlidingWindow" or "Summarization",
+                    $"{provider}:Conversation HistoryStrategy must be SlidingWindow or Summarization.")
+                .Validate(o => o.MaxMessages > 0, $"{provider}:Conversation MaxMessages must be positive.")
+                .ValidateOnStart();
+        }
+
+        services.AddMemoryCache();
+        services.AddSingleton<SupportAgentSessions>();
         services.AddScoped<OrderTools>();
-        services.AddScoped<SupportAgentFactory>();
+        services.AddScoped(sp => new SupportAgentFactory(
+            sp.GetRequiredService<IChatClient>(),
+            sp.GetRequiredService<OrderTools>(),
+            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(OllamaOptions.SectionName)));
         services.AddScoped<ICustomerSupportAgent, OllamaCustomerSupportAgent>();
 
         services.AddOptions<FoundryOptions>()
@@ -73,6 +90,10 @@ public static class DependencyInjection
             return new ChatClient(settings.Deployment, policy, options).AsIChatClient();
 #pragma warning restore OPENAI001
         });
+        services.AddKeyedScoped("Foundry", (sp, _) => new SupportAgentFactory(
+            sp.GetRequiredKeyedService<IChatClient>("Foundry"),
+            sp.GetRequiredService<OrderTools>(),
+            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(FoundryOptions.SectionName)));
         services.AddKeyedScoped<ICustomerSupportAgent, FoundryCustomerSupportAgent>("Foundry");
         return services;
     }

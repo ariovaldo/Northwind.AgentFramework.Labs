@@ -2,21 +2,49 @@
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Próxima aula · Sessões e contexto.** Vamos perguntar pelo pedido 10248 e depois enviar “E qual é a data solicitada?” na mesma conversa. Hoje cada requisição é independente.
+**Aula 02 · Agent Sessions e Conversation Context.** A API mantém o contexto entre requisições ao mesmo provedor.
 
-| Etapa | Progresso | O que aprendemos |
+| Aula | Progresso | Conteúdo |
 |---|---|---|
-| 1 · Fundamentos | Concluída | Criar e executar um agente com `RunAsync`, definir instruções e consultar pedidos com três ferramentas. |
-| 2 · Conversas | Próxima | Manter o contexto entre mensagens e isolar sessões. |
-| 3 a 5 | Planejadas | Streaming e respostas estruturadas, observabilidade e aprovação humana. |
-| 6 a 9 | Planejadas | Embeddings e RAG, ferramentas com MCP, colaboração entre agentes e workflows. |
-| 10 · Provedores | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
+| `01-agent-fundamentals` | Concluída | Criar e executar um agente com `RunAsync`, definir instruções e consultar pedidos com três ferramentas. |
+| `02-agent-sessions` | Concluída | Manter sessões isoladas e configurar a redução do histórico. |
+| `03-streaming-structured-output` | Próxima | Streaming e respostas estruturadas. |
+| `04-middleware-observability` | Planejada | Middleware e observabilidade. |
+| `05-human-in-the-loop` | Planejada | Aprovação humana. |
+| `06-embeddings-rag` | Planejada | Embeddings e RAG. |
+| `07-advanced-tools-mcp` | Planejada | Ferramentas avançadas e MCP. |
+| `08-workflows` | Planejada | Workflows. |
+| `09-multi-agent-systems` | Planejada | Colaboração entre agentes. |
+| `10-provider-independence` | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
 
 ### Como revisar a última aula
 
+1. Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), execute a requisição 1 do Ollama sem `sessionId`. A resposta contém `answer` e um novo `sessionId`.
+2. Execute 1a. A pergunta “What is its requested delivery date?” reutiliza o identificador. O modelo deve consultar a data solicitada do pedido 10248, 16 de janeiro de 2026.
+3. Execute 1b para enviar a mesma pergunta sem histórico. O agente deve pedir o número do pedido. Execute 1c para verificar que o Foundry rejeita a sessão do Ollama.
+
+O [exemplo .NET de conversas](https://learn.microsoft.com/en-us/agent-framework/get-started/multi-turn) mostra como passar a mesma `AgentSession` a cada `RunAsync`. Em Northwind, `SupportAgentSessions` cria essa sessão com `CreateSessionAsync` e guarda o histórico no [IMemoryCache](https://learn.microsoft.com/en-us/aspnet/core/performance/caching/memory?view=aspnetcore-10.0) após a primeira resposta. O nome do agente e o GUID identificam a conversa. Cada requisição usa seu próprio agente e suas próprias ferramentas. Um `SemaphoreSlim` por sessão permite que apenas uma mensagem por vez altere aquele histórico.
+
+Cada acesso renova o prazo de 30 minutos. Reiniciar a API apaga as conversas. Uma sessão desconhecida, expirada ou de outro provedor retorna HTTP 404. Omita `sessionId` para recomeçar. Um valor que não seja um GUID válido retorna HTTP 400. Neste laboratório sem autenticação, quem conhece o identificador pode continuar a conversa no mesmo provedor.
+
+### Aula 02.2 · Gerenciamento do histórico
+
+Em [appsettings.json](src/Northwind.Api/appsettings.json), `AI:Ollama:Conversation` e `AI:Foundry:Conversation` definem a estratégia e o limite de mensagens de cada provedor separadamente. O `SupportAgentFactory` associa o redutor ao `InMemoryChatHistoryProvider`. O framework aplica a redução ao recuperar o histórico antes de uma nova pergunta.
+
+- `Summarization` (Foundry) usa o próprio cliente do provedor para resumir mensagens antigas. Isso pode gerar uma chamada adicional a cada pergunta após ultrapassar o alvo, com custo e latência adicionais.
+- `SlidingWindow` (Ollama) seleciona mensagens recentes localmente. O redutor exclui mensagens com chamadas e resultados de ferramentas do histórico reduzido.
+
+Se a seção `Conversation` for omitida, o Ollama usa `SlidingWindow` e o Foundry usa `Summarization`. `MaxMessages` vale 10 por padrão. É uma contagem de mensagens do histórico, não de tokens ou perguntas. Na sumarização, é um alvo e o resumo pode ocupar espaço adicional. A expiração de 30 minutos continua independente dessa configuração. Os dois redutores são experimentais no Microsoft.Extensions.AI 10.11.1.
+
+Para comparar, defina `AI__Ollama__Conversation__MaxMessages=2` e reinicie a API. Na mesma sessão, consulte o pedido 10248, depois o 10250 e pergunte qual foi o primeiro pedido. Repita com `AI__Ollama__Conversation__HistoryStrategy=Summarization` em uma nova sessão após reiniciar. O resumo pode preservar o primeiro número, enquanto a janela curta pode descartá-lo. O teste `ReducesHistoryBeforeTheNextQuestion` mostra as mensagens recebidas pelo cliente sem depender das respostas de um modelo real.
+
+**Próximo exercício** — observar como a resposta chega em partes com streaming.
+
+### Configuração dos provedores
+
 Abra [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) e consulte o pedido 10248. Compare o status retornado por `GET /api/orders/10248` com as respostas de `POST /api/support/ollama/ask` e `POST /api/support/foundry/ask`. O status esperado é `Shipped`. Para acompanhar a consulta, coloque um ponto de interrupção em `OrderTools`.
 
-Cada rota usa sua própria seção do [appsettings.Development.json](src/Northwind.Api/appsettings.Development.json), `AI:Ollama` ou `AI:Foundry`. Para substituir as configurações do Foundry por variáveis de ambiente, use `AI__Foundry__Endpoint` e `AI__Foundry__Deployment`.
+Cada rota usa sua própria seção do [appsettings.json](src/Northwind.Api/appsettings.json), `AI:Ollama` ou `AI:Foundry`. Para substituir as configurações do Foundry por variáveis de ambiente, use `AI__Foundry__Endpoint` e `AI__Foundry__Deployment`.
 
 Na inicialização, a API valida as duas seções com `OllamaOptions` e `FoundryOptions`. Uma configuração inválida impede a inicialização. A autenticação no Azure só ocorre ao usar o Foundry.
 

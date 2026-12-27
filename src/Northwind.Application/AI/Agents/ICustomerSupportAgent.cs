@@ -1,6 +1,8 @@
 namespace Northwind.Application.AI.Agents;
 
+public sealed record SupportReply(Guid SessionId, string Answer);
+
 public interface ICustomerSupportAgent
 {
-    Task<string> AskAsync(string message, CancellationToken cancellationToken = default);
+    Task<SupportReply?> AskAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default);
 }

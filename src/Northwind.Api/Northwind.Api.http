@@ -6,16 +6,42 @@ GET {{host}}/api/orders/10248
 GET {{host}}/api/orders/999999
 
 ### Foundry (Azure sign-in required)
+# @name foundryStart
 POST {{host}}/api/support/foundry/ask
 Content-Type: application/json
 
 {"message":"What is the status of order 10248?"}
 
+### Foundry follow-up
+POST {{host}}/api/support/foundry/ask
+Content-Type: application/json
+
+{"sessionId":"{{foundryStart.response.body.$.sessionId}}","message":"What is its requested delivery date?"}
+
 ### 1 — Single Tool
+# @name ollamaStart
 POST {{host}}/api/support/ollama/ask
 Content-Type: application/json
 
 {"message":"What is the status of order 10248?"}
+
+### 1a — Same conversation
+POST {{host}}/api/support/ollama/ask
+Content-Type: application/json
+
+{"sessionId":"{{ollamaStart.response.body.$.sessionId}}","message":"What is its requested delivery date?"}
+
+### 1b — New conversation
+POST {{host}}/api/support/ollama/ask
+Content-Type: application/json
+
+{"message":"What is its requested delivery date?"}
+
+### 1c — Different provider (404)
+POST {{host}}/api/support/foundry/ask
+Content-Type: application/json
+
+{"sessionId":"{{ollamaStart.response.body.$.sessionId}}","message":"What is its requested delivery date?"}
 
 ### 2 — Requested Delivery Date
 POST {{host}}/api/support/ollama/ask

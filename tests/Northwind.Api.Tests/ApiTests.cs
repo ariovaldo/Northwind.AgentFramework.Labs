@@ -16,10 +16,12 @@ public class ApiTests : WebApplicationFactory<Program>
     {
         public CancellationToken? Token { get; private set; }
 
-        public Task<string> AskAsync(string message, CancellationToken cancellationToken = default)
+        public Task<SupportReply?> AskAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
         {
             Token = cancellationToken;
-            return Task.FromResult("Received " + message);
+            return Task.FromResult<SupportReply?>(sessionId == Guid.Empty
+                ? null
+                : new SupportReply(sessionId ?? Guid.NewGuid(), "Received " + message));
         }
     }
 
@@ -58,7 +60,23 @@ public class ApiTests : WebApplicationFactory<Program>
         using var client = CreateClient();
         var result = await client.PostAsJsonAsync("/api/support/ollama/ask", new { message = "Hello" });
         result.EnsureSuccessStatusCode();
-        Assert.Equal("Received Hello", (await result.Content.ReadFromJsonAsync<AskSupportResponse>())!.Answer);
+        var reply = await result.Content.ReadFromJsonAsync<AskSupportResponse>();
+        Assert.Equal("Received Hello", reply!.Answer);
+        Assert.NotEqual(Guid.Empty, reply.SessionId);
+
+        var followUp = await client.PostAsJsonAsync("/api/support/ollama/ask",
+            new { reply.SessionId, message = "And its date?" });
+        Assert.Equal(reply.SessionId, (await followUp.Content.ReadFromJsonAsync<AskSupportResponse>())!.SessionId);
+    }
+
+    [Fact]
+    public async Task UnknownSessionReturnsProblem()
+    {
+        using var client = CreateClient();
+        var result = await client.PostAsJsonAsync("/api/support/foundry/ask",
+            new { sessionId = Guid.Empty, message = "Hello" });
+        Assert.Equal(HttpStatusCode.NotFound, result.StatusCode);
+        Assert.Equal("application/problem+json", result.Content.Headers.ContentType?.MediaType);
     }
 
     [Theory]

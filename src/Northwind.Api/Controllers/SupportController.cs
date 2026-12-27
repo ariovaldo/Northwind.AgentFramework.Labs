@@ -27,8 +27,13 @@ public sealed class SupportController : ControllerBase
     {
         try
         {
-            var answer = await agent.AskAsync(request.Message, cancellationToken);
-            return Ok(new AskSupportResponse(answer));
+            var reply = await agent.AskAsync(request.Message, request.SessionId, cancellationToken);
+            if (reply is null)
+            {
+                return Problem(statusCode: 404, title: "Support session not found or expired.");
+            }
+
+            return Ok(new AskSupportResponse(reply.SessionId, reply.Answer));
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

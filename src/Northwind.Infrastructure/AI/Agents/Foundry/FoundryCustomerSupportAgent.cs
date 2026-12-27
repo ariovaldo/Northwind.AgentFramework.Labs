@@ -1,26 +1,23 @@
 using System.ClientModel;
 using Azure.Identity;
 using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Northwind.Application.AI.Agents;
-using Northwind.Infrastructure.AI.Tools;
 
 namespace Northwind.Infrastructure.AI.Agents.Foundry;
 
 internal sealed class FoundryCustomerSupportAgent(
-    [FromKeyedServices("Foundry")] IChatClient client,
-    OrderTools tools) : ICustomerSupportAgent
+    [FromKeyedServices("Foundry")] SupportAgentFactory factory,
+    SupportAgentSessions sessions) : ICustomerSupportAgent
 {
-    private readonly AIAgent _agent = new SupportAgentFactory(client, tools)
+    private readonly AIAgent _agent = factory
         .CreateCustomerSupportAgent("FoundryCustomerSupportAgent");
 
-    public async Task<string> AskAsync(string message, CancellationToken cancellationToken = default)
+    public async Task<SupportReply?> AskAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
     {
         try
         {
-            var response = await _agent.RunAsync(message, cancellationToken: cancellationToken);
-            return response.Text;
+            return await sessions.RunAsync(_agent, message, sessionId, cancellationToken);
         }
         catch (Exception ex) when (ex is ClientResultException or AuthenticationFailedException)
         {

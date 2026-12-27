@@ -4,16 +4,17 @@ using OllamaSharp.Models.Exceptions;
 
 namespace Northwind.Infrastructure.AI.Agents.Ollama;
 
-internal sealed class OllamaCustomerSupportAgent(SupportAgentFactory factory) : ICustomerSupportAgent
+internal sealed class OllamaCustomerSupportAgent(
+    SupportAgentFactory factory,
+    SupportAgentSessions sessions) : ICustomerSupportAgent
 {
     private readonly AIAgent _agent = factory.CreateCustomerSupportAgent();
 
-    public async Task<string> AskAsync(string message, CancellationToken cancellationToken = default)
+    public async Task<SupportReply?> AskAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
     {
         try
         {
-            var response = await _agent.RunAsync(message, cancellationToken: cancellationToken);
-            return response.Text;
+            return await sessions.RunAsync(_agent, message, sessionId, cancellationToken);
         }
         catch (Exception ex) when (ex is OllamaException or ModelDoesNotSupportToolsException)
         {
