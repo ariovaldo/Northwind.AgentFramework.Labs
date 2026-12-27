@@ -4,7 +4,7 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Módulo 08 · Workflows concluído.** Próximo exercício · 09 · Colaboração entre agentes.
+**Módulo 09 · Multi-Agent Systems concluído.** Próximo exercício · 10 · Comparar a mesma consulta no Ollama e no Foundry.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
@@ -16,7 +16,7 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 | `06-embeddings-rag` | Concluída | 06.4 · RAG integrado ao SupportAgent. A 06.3.2 · Knowledge Management API permanece adiada. |
 | `07-advanced-tools-mcp` | Concluída | 07.5.3 validada com falhas simuladas e API desligada no Inspector. 07.5.4 fica como melhoria futura. |
 | `08-workflows` | Concluída | 08.1 a 08.8 · Consultas, mensagens tipadas, sequência, condições, concorrência, orquestração de agentes e checkpoints. |
-| `09-multi-agent-systems` | Planejada | Colaboração entre agentes. |
+| `09-multi-agent-systems` | Concluída | 09.1 a 09.5 · Handoff, Group Chat, Magentic e avaliação comparativa. |
 | `10-provider-independence` | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
 
 ### Como revisar a Aula 02
@@ -797,7 +797,202 @@ O teste usa dados sintéticos e apaga a pasta temporária ao terminar. Os dois i
 
 **Validação final da 08.8 em dois processos.** Em um experimento separado com dados sintéticos, o primeiro processo consultou o pedido 10248 uma vez, simulou um timeout do agente e gravou `SessionId` e `CheckpointId` junto aos arquivos JSON. Após o encerramento, outro processo abriu a pasta, reconstruiu `CheckpointInfo` e chamou `ResumeAsync` com o repositório configurado para falhar. Apenas `SupportAgent` executou. O agente recebeu o pedido 10248 com status `Shipped` e o contador de leituras ficou em zero.
 
-**Próximo exercício · 09.** Estudar colaboração entre agentes a partir da orquestração da 08.7.
+### Módulo 09 · Multi-Agent Systems
+
+Plano para .NET 10 e Microsoft.Agents.AI.Workflows 1.19.0. Usaremos os [padrões de arquitetura da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/ai-ml/guide/ai-agent-design-patterns/) e os [exemplos .NET](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/03-workflows/Orchestration), conferindo cada API no pacote local.
+
+| Aula | Caso Northwind | Critério de validação |
+|---|---|---|
+| 09.1 · Fundamentos e estratégias | Comparar uma consulta simples, o fluxo da 08.7 e um atendimento que muda de assunto. | Justificar quem escolhe o próximo turno, quais dados circulam e quando parar. |
+| 09.2 · [Handoff](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/handoff) | Transferir o atendimento da triagem para o especialista em entregas ou em políticas. | Verificar o responsável pelo turno seguinte, o contexto recebido e os limites de transferência. |
+| 09.3 · [Group Chat](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/group-chat) | Fazer um revisor conferir a resposta de atendimento contra os fatos do pedido. | Encerrar após aprovação ou limite de rodadas e identificar uma promessa de entrega sem evidência. |
+| 09.4 · [Magentic](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/magentic) | Investigar uma reclamação aberta envolvendo entrega e políticas. | Observar o plano, a reação à falta de evidências e a parada sem progresso. |
+| 09.5 · Avaliação comparativa | Executar casos comuns com a estratégia mais simples e as alternativas pertinentes. | Comparar fidelidade aos fatos, chamadas, turnos e falhas com clientes simulados. Medir latência e tokens quando disponíveis em execução real. |
+
+### Aula 09.1 · Fundamentos e estratégias de orquestração multiagente
+
+Na 08.7 o grafo já sabe quem participa. O `PolicyAgent` não precisa conhecer o pedido e só o `SupportAgent` recebe ambas as análises. Se o cliente muda de assunto, precisamos decidir se basta consultar outra ferramenta ou se outro agente deve assumir a conversa. Transferir a conversa não concede autorização para cancelar pedidos.
+
+**Conclusão da 09.1.** A dependência de dados determina a ordem das tarefas. Uma pesquisa específica por status precisa esperar a consulta do pedido. Na 08.7 a pesquisa genérica pode rodar em paralelo porque o status só é necessário ao aplicar a regra.
+
+### Aula 09.2 · Handoff Orchestration
+
+Em [SupportHandoff](src/Northwind.Infrastructure/AI/MultiAgent/Handoff/SupportHandoff.cs), o código define os caminhos permitidos e o modelo escolhe uma ferramenta de transferência. O especialista pode responder diretamente ou devolver o atendimento à triagem quando o assunto muda.
+
+```mermaid
+flowchart LR
+    T[TriageAgent] <--> O[OrderAgent]
+    T <--> D[DeliveryAgent]
+    T <--> P[PolicyAgent]
+```
+
+A [SupportAgentFactory](src/Northwind.Infrastructure/AI/Agents/SupportAgentFactory.cs) limita as ferramentas de negócio de cada especialista. Pedidos consulta status, entregas consulta a data solicitada e políticas usa o provedor de pesquisa quando configurado. Nenhum participante pode executar cancelamentos.
+
+Como no [exemplo .NET](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/03-workflows/Orchestration/Handoff/Program.cs), mantemos um `StreamingRun` por conversa. Na versão 1.19.0, `AskAsync` envia a mensagem e um `TurnToken`. Por padrão, uma nova pergunta volta à triagem. Com `EnableReturnToPrevious()`, quem pediu o número do pedido recebe a resposta diretamente.
+
+Escolhemos um limite de 12 etapas internas (`supersteps`) por pergunta para detectar ciclos. A contagem inclui etapas de controle. Em caso de erro, descarte a execução com `await using`.
+
+**Revisão da 09.2.** Execute os [testes de Handoff](tests/Northwind.Infrastructure.Tests/SupportHandoffTests.cs) com o framework real e respostas simuladas, sem credenciais.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~SupportHandoffTests
+```
+
+1. Em `OrderAgentKeepsTheNextTurn`, pare em `var tools`. Quando o cliente responde apenas “10248”, confira o histórico e a presença de `GetOrderStatus`. O repositório deve registrar uma leitura.
+2. Em `DeliveryReturnsToTriageForPolicyQuestions`, acompanhe as chamadas 3 a 5. Identifique quem recebe a mudança de assunto, quem escolhe o destino e quem responde. O teste simula a ausência de referências.
+3. Em `StopsRepeatedTransfers`, observe `steps` em `AskAsync`. O cliente simulado sempre solicita outra transferência. O limite deve interromper o ciclo antes do timeout de segurança do teste.
+
+#### Handoff via HTTP com Ollama
+
+Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), execute as duas requisições da 09.2 em ordem. A primeira envia apenas `message` a `POST /api/support/ollama/multi-agent/handoff`. A segunda reutiliza o `sessionId` recebido e informa o pedido 10248. Na API em execução, a consulta usa o SQL Server configurado.
+
+O [HandoffInquiry](src/Northwind.Infrastructure/AI/MultiAgent/Handoff/HandoffInquiry.cs) mantém a execução e o escopo das ferramentas em memória por conversa. As perguntas da mesma sessão são processadas uma por vez. Após 15 minutos de inatividade, falha da execução ou reinício da API, o ID anterior retorna 404. Para recomeçar, omita o ID.
+
+O teste [LiveOllamaHandoff](tests/Northwind.Api.Tests/ApiTests.cs) usa o servidor HTTP de testes do ASP.NET Core e um repositório sintético. Com `qwen3.5:2b`, a execução levou 3 min 26 s. Os dois turnos mantiveram o mesmo ID, houve leitura do repositório e a resposta ao pedido 1 incluiu `Pending`. A validação não cobre o banco real nem a busca de políticas.
+
+```powershell
+$env:AI__Ollama__Endpoint = "http://localhost:11434"
+$env:NORTHWIND_LIVE = "1"
+try {
+    dotnet test tests/Northwind.Api.Tests --filter FullyQualifiedName~LiveOllamaHandoff
+} finally {
+    Remove-Item Env:NORTHWIND_LIVE
+}
+```
+
+### Aula 09.3 · Group Chat Orchestration
+
+O cliente pergunta se a entrega está garantida para 17 de janeiro. O pedido registra essa data apenas como solicitada. O atendimento redige uma resposta e o revisor compara o texto com os fatos. Ambos recebem a mesma conversa, incluindo as correções anteriores.
+
+O [DeliveryGroupChat](src/Northwind.Infrastructure/AI/MultiAgent/GroupChat/DeliveryGroupChat.cs) consulta `OrderService.GetOrderDetailsAsync` uma vez. A primeira mensagem contém a pergunta e os fatos originais. Assim, o revisor consegue confrontar a data do rascunho com a do pedido mesmo quando o autor reproduz a informação incorretamente. Nenhum participante recebe ferramentas.
+
+O [RoundRobinGroupChatManager](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/group-chat) alterna entre `SupportAgent` e `ReviewerAgent`. Cada participação conta como uma iteração. Com `MaximumIterationCount = 4`, há espaço para duas versões e duas revisões. O grupo pode parar no segundo turno. Para publicar a resposta, conferimos se a última mensagem é `APPROVED` do revisor e se a anterior é um texto do atendimento.
+
+Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), execute a requisição da 09.3 com o pedido 10249. Cada chamada a `POST /api/support/ollama/multi-agent/group-chat` inicia um grupo independente. Pedido inexistente retorna 404 sem chamar o modelo. Uma revisão concluída retorna 200. Confira `requiresReview` antes de exibir `answer`. Se faltar aprovação, a resposta vem nula e nenhuma tarefa humana é criada automaticamente.
+
+**Revisão da 09.3.** Nos [testes do grupo](tests/Northwind.Infrastructure.Tests/DeliveryGroupChatTests.cs), depure `OnlyAnExplicitReviewReleasesTheLatestDraft` com `REVISE: Remove the guarantee.`. Na terceira chamada, procure a correção em `messages`. Em `WorkflowOutputEvent`, compare `history[^1]` e `history[^2]`. Qual mensagem pertence ao cliente? Repita com `NOT APPROVED` e observe por que testar apenas se o texto contém `APPROVED` seria insuficiente.
+
+```powershell
+dotnet test --filter FullyQualifiedName~GroupChat
+```
+
+**Validação com Ollama.** Em `LiveOllamaGroupChat`, o servidor HTTP de testes usa o pedido sintético 1, com data solicitada de 2026-01-02. O teste verifica uma leitura, a aprovação e a presença da data e de “not guaranteed” na resposta em inglês. O `qwen3.5:2b` excedeu o limite de dez minutos do cliente HTTP. O `qwen2.5:1.5b` inicialmente aprovou um texto sem a data no formato pedido. Após explicitar o formato e a ressalva nas instruções dos dois participantes, o teste passou em 19 segundos. A aprovação pelo modelo ainda pode falhar em outras execuções.
+
+Para repetir no servidor local, ajuste o endereço do Ollama e execute em uma nova sessão PowerShell.
+
+```powershell
+$env:AI__Ollama__Endpoint = "http://localhost:11434"
+$env:AI__Ollama__ModelName = "qwen2.5:1.5b"
+$env:NORTHWIND_LIVE = "1"
+dotnet test tests/Northwind.Api.Tests --filter FullyQualifiedName~LiveOllamaGroupChat
+```
+
+### Aula 09.4 · Magentic Orchestration
+
+“Meu pedido 10248 foi enviado? Por que ainda não chegou?” O status `Shipped` confirma o envio. A base Northwind não possui rastreamento da transportadora para explicar a causa do atraso.
+
+Em [OrderInvestigation](src/Northwind.Infrastructure/AI/MultiAgent/Magentic/OrderInvestigation.cs), o gerente pode consultar status com `OrderAgent`, data solicitada com `DeliveryAgent` e referências de cancelamento com `PolicyAgent`. As descrições informam as capacidades de cada agente ao gerente. Nenhum participante recebe a ferramenta de cancelamento.
+
+O [Magentic](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/magentic) organiza fatos e plano no *Task Ledger*. A cada atualização do *Progress Ledger*, observe se houve avanço, quem deve falar e se o pedido foi atendido. Para este exemplo escolhemos seis rodadas de coordenação, limite de estagnação dois e um replanejamento. Cada rodada pode envolver mais de uma chamada ao modelo.
+
+**Revisão da 09.4.** Execute [OrderInvestigationTests](tests/Northwind.Infrastructure.Tests/OrderInvestigationTests.cs) com o framework 1.19.0 e respostas simuladas, sem credenciais.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~OrderInvestigationTests
+```
+
+1. Em `ManagerDelegatesStatusAndReportsMissingTracking`, inspecione `FullTaskLedger` no evento de criação do plano. Acompanhe `NextSpeaker` e a leitura única do pedido. A resposta final informa a limitação de rastreamento.
+2. Em `ReplansWhenTheCarrierHasNoTrackingData`, pare em `trace.Progress.Add`. O teste copia os valores durante a execução porque o conteúdo do registro pode mudar. Compare a sequência observada com `MagenticReplannedEvent`. Mesmo ao terminar, o gerente não marcou a solicitação como satisfeita.
+
+**Grafana · 09.4.** Em uma nova execução, abra o span HTTP da rota `magentic`. Os eventos `magentic.plan_created`, `magentic.progress` e `magentic.replanned` mostram as decisões do gerente. Compare `magentic.next_speaker` com os spans `invoke_agent` para verificar se o especialista selecionado executou. Confira `magentic.replan_count` e `magentic.requires_review` no fim da requisição. Os eventos não incluem a pergunta, o plano ou a resposta.
+
+#### Investigação de entrega e cancelamento via HTTP
+
+Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), use a requisição da 09.4 para uma investigação independente. Para uma consulta simples de status, continue usando a rota de atendimento da Aula 01.
+
+```http
+POST http://localhost:5080/api/support/ollama/multi-agent/magentic
+Content-Type: application/json
+
+{"orderId":10248,"question":"My order has not arrived. What is its status? Why is it late and can I cancel it?"}
+```
+
+O serviço consulta o pedido antes de iniciar o plano e inclui o status e a data solicitada na tarefa. Os especialistas podem consultar novamente apenas o pedido da requisição. O gerente pode pedir ao `PolicyAgent` que pesquise referências. A investigação não executa cancelamentos.
+
+Com HTTP 200, `replans` informa quantas vezes o plano foi revisto. Se o último registro de progresso não confirmar a conclusão ou faltar texto final, a API retorna `requiresReview: true` e `answer: null`. Esse sinal não cria uma tarefa humana. A avaliação do gerente não garante a correção factual. Entrada inválida retorna 400, pedido ausente 404, indisponibilidade 503 e timeout do serviço 504.
+
+Nos [testes da API](tests/Northwind.Api.Tests/ApiTests.cs), compare os casos de `MagenticHandlesMissingPoliciesAndStalls`. A busca simulada retorna zero referências. Compare a resposta que explicita a limitação com o caso `stall`, que retém o resultado após um replanejamento.
+
+```powershell
+dotnet test tests/Northwind.Api.Tests --filter FullyQualifiedName~MagenticHandles
+```
+
+**Validação real da 09.4.** O teste `LiveOllamaMagentic` passou em 3 min 4 s com `qwen2.5:1.5b` e o servidor HTTP de testes. O repositório fornece o pedido sintético 1 e a busca de políticas retorna uma lista vazia. O teste verificou a conclusão indicada pelo gerente e a presença de `Pending` na resposta. A redação sobre cancelamento, o SQL Server e a pesquisa vetorial real ficaram fora dessa validação.
+
+Para repetir em uma nova sessão PowerShell, ajuste o endereço do Ollama.
+
+```powershell
+$env:AI__Ollama__Endpoint = "http://localhost:11434"
+$env:AI__Ollama__ModelName = "qwen2.5:1.5b"
+$env:NORTHWIND_LIVE = "1"
+dotnet test tests/Northwind.Api.Tests --filter FullyQualifiedName~LiveOllamaMagentic
+```
+
+### Aula 09.5 · Avaliação e decisões arquiteturais
+
+Os [testes comparativos](tests/Northwind.Infrastructure.Tests/MultiAgentEvaluationTests.cs) usam o pedido sintético 10249. A primeira pergunta pede a data solicitada em `yyyy-MM-dd` e pergunta se a entrega está garantida. Verifique separadamente a data (17 de janeiro de 2026), a ressalva sobre a garantia e o formato. Os testes simulados verificam a passagem dos fatos e a quantidade de chamadas previstas no roteiro. A qualidade da redação depende do modelo real.
+
+| Estratégia | Chamadas simuladas ao modelo | Quando usar no Northwind |
+|---|---:|---|
+| Sequential · 08.3 | 0 | Consulta com ID conhecido e resposta fixa em C#. O fluxo recebe apenas o ID. |
+| Single-Agent | 2 | Pergunta livre que exige uma ferramenta e uma resposta. |
+| Handoff | 3 | Triagem e transferência quando o especialista precisa assumir a conversa. |
+| Group Chat | 2 | Redação e aprovação imediata. Uma correção com nova revisão leva a quatro turnos. |
+| Concurrent · 08.7 | 3 | Cancelamento com duas análises independentes e uma síntese. |
+| Magentic · 09.4 | 7 | Investigação com plano adaptativo. Contagem do roteiro de status e rastreamento do pedido 10248 em `OrderInvestigationTests`. |
+
+As quatro primeiras linhas tratam de entrega. Cada uma faz uma leitura. Para cancelamento, as aulas 08.6 e 08.7 consultam os mesmos fatos e referências em paralelo. A 08.6 usa uma chamada ao modelo. A 08.7 usa três com referências e duas quando a pesquisa falha, pois dispensa o especialista em políticas. Nos dois casos a decisão de exigir confirmação permanece em C#. A validação visual dos eventos da 09.4 no Grafana continua opcional.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~MultiAgentEvaluationTests
+```
+
+Para comparar respostas reais, em uma nova sessão PowerShell ajuste o servidor local. A ordem é agente único, grupo, grupo e agente único. Cada execução começa com histórico novo. O cronômetro inclui toda a operação e os tokens vêm apenas dos spans `chat` da Aula 04. Um valor `n/a` indica medição incompleta.
+
+```powershell
+$env:AI__Ollama__Endpoint = "http://localhost:11434"
+$env:AI__Ollama__ModelName = "qwen2.5:1.5b"
+$env:NORTHWIND_LIVE = "1"
+dotnet test tests/Northwind.Infrastructure.Tests -c Release --filter FullyQualifiedName~CompareDeliveryWithOllama --logger "console;verbosity=detailed"
+```
+
+**Amostra local com qwen2.5:1.5b.** Cada execução fez duas chamadas e uma leitura. O teste real registra o texto para avaliação manual. Passar no teste confirma a coleta dos spans. A comparação de qualidade abaixo foi feita lendo as respostas.
+
+| Ordem | Estratégia | Tempo total | Tokens de entrada | Tokens de saída |
+|---|---|---:|---:|---:|
+| 1 | Single-Agent | 8,58 s | 1377 | 57 |
+| 2 | Group Chat | 10,82 s | 386 | 94 |
+| 3 | Group Chat | 7,04 s | 355 | 63 |
+| 4 | Single-Agent | 7,02 s | 1378 | 58 |
+
+**Médias por consulta ao pedido 10249**
+
+| Estratégia | Tempo | Tokens de entrada | Tokens de saída | Total de tokens |
+|---|---:|---:|---:|---:|
+| Single-Agent | 7,80 s | 1.377,5 | 57,5 | 1.435 |
+| Group Chat | 8,93 s | 370,5 | 78,5 | 449 |
+
+Nesta amostra, o Group Chat consumiu **68,7% menos tokens** e levou **1,13 s a mais** por consulta, em média. A economia veio da entrada. O grupo gerou mais tokens de saída.
+
+As quatro respostas acertaram a data em formato ISO e ressalvaram a ausência de garantia. A segunda continha campos de modelo de carta como `[Customer]`. Em uma execução preliminar o grupo aprovou a data correta por extenso. Para esta consulta, prefira a resposta fixa quando o ID e a intenção já forem conhecidos. Para texto livre, comece com um agente. Reserve a revisão para situações que justifiquem uma segunda avaliação.
+
+O grupo recebeu os fatos em JSON e o agente único recebeu ferramentas. A diferença de tokens inclui essas escolhas de implementação. Duas medições por estratégia não bastam para prever a latência em produção. Para estimar custo em um provedor tarifado, aplique as tarifas de entrada e saída separadamente. A amostra local não mede custo monetário.
+
+**Conclusão do módulo 09.** Antes de trocar a arquitetura, repita a consulta com um agente que receba apenas a ferramenta de data de entrega. Mantenha o modelo, a pergunta e os critérios de qualidade. Esse experimento ainda está pendente e ajudaria a estimar quanto do consumo vem das definições de ferramentas.
+
+### Próximo exercício · Módulo 10 · Provider Independence
+
+Após validar o deployment do Foundry, envie a mesma pergunta sobre o pedido 10249 às rotas de atendimento do Ollama e do Foundry. Inicie uma sessão nova em cada provedor e mantenha as mesmas instruções e ferramentas. Registre o modelo ou deployment, a ferramenta selecionada, a data retornada, a ressalva sobre a garantia, o formato, a latência e os tokens disponíveis. Use os critérios da 09.5 para comparar as respostas.
 
 ### Configuração dos provedores
 

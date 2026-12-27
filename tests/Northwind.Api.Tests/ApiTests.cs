@@ -8,9 +8,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Northwind.Api.Contracts.Support;
 using Northwind.Api.Controllers;
 using Northwind.Application.AI.Agents;
+using Northwind.Application.AI.Workflows;
 using Northwind.Application.Orders;
 using Northwind.Domain.Orders;
 
+// Tests HTTP contracts for support, sessions, approvals and direct order queries.
 public class ApiTests : WebApplicationFactory<Program>
 {
     private sealed class FakeAgent : ICustomerSupportAgent
@@ -74,13 +76,208 @@ public class ApiTests : WebApplicationFactory<Program>
     private readonly FakeAgent agent = new();
     private readonly FakeAgent foundry = new();
 
+    private const string HandoffUrl = "/api/support/ollama/multi-agent/handoff";
+
+    [Fact]
+    public async Task HandoffKeepsTheSpecialistAndIsolatesSessions()
+    {
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services => services.AddScoped<IChatClient>(_ => new ScriptedClient((options, messages) =>
+            {
+                var tools = options!.Tools!;
+                if (tools.Count == 3)
+                {
+                    var target = Assert.Single(tools, t => t.Description.Contains("Order status"));
+                    return new(ChatRole.Assistant, [new FunctionCallContent("route", target.Name, new Dictionary<string, object?>())]);
+                }
+                Assert.Contains(tools, t => t.Name == "GetOrderStatus");
+                var inputs = messages.Where(m => m.Role == ChatRole.User).ToArray();
+                if (inputs.Length == 1)
+                    return new(ChatRole.Assistant, "Which order?");
+                if (inputs.Last().Text == "fail")
+                    throw new HttpRequestException("private");
+                return new(ChatRole.Assistant, inputs.First().Text);
+            }))));
+        using var client = host.CreateClient();
+        var first = await AskHandoffAsync(client, "Check shipment");
+        var other = await AskHandoffAsync(client, "Check status");
+        Assert.NotEqual(first.SessionId, other.SessionId);
+        Assert.Equal("Check shipment", (await AskHandoffAsync(client, "1", first.SessionId)).Answer);
+        Assert.Equal("Check status", (await AskHandoffAsync(client, "2", other.SessionId)).Answer);
+        var failed = await client.PostAsJsonAsync(HandoffUrl, new { first.SessionId, message = "fail" });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        var expired = await client.PostAsJsonAsync(HandoffUrl, new { first.SessionId, message = "retry" });
+        Assert.Equal(HttpStatusCode.NotFound, expired.StatusCode);
+    }
+
+    private sealed class LiveOllamaAttribute : FactAttribute
+    {
+        public LiveOllamaAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("NORTHWIND_LIVE") != "1")
+                Skip = "Set NORTHWIND_LIVE=1 to run against Ollama.";
+        }
+    }
+
+    private const string MagenticUrl = "/api/support/ollama/multi-agent/magentic";
+
+    [Theory]
+    [InlineData(0, "status", HttpStatusCode.BadRequest)]
+    [InlineData(1, " ", HttpStatusCode.BadRequest)]
+    [InlineData(99, "status", HttpStatusCode.NotFound)]
+    [InlineData(1, "fail", HttpStatusCode.ServiceUnavailable)]
+    [InlineData(1, "timeout", HttpStatusCode.GatewayTimeout)]
+    [InlineData(1, "stall", HttpStatusCode.OK)]
+    [InlineData(1, "Can I cancel my late order?", HttpStatusCode.OK)]
+    public async Task MagenticHandlesMissingPoliciesAndStalls(int orderId, string question, HttpStatusCode expected)
+    {
+        var searches = 0;
+        var updates = 0;
+        const string answer = "Pending. No carrier tracking or cancellation policy available.";
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services =>
+            {
+                services.AddScoped(_ => new Microsoft.Agents.AI.TextSearchProvider((_, _) =>
+                {
+                    Interlocked.Increment(ref searches);
+                    return Task.FromResult<IEnumerable<Microsoft.Agents.AI.TextSearchProvider.TextSearchResult>>([]);
+                }));
+                services.AddScoped<IChatClient>(_ => new ScriptedClient((options, messages) =>
+                {
+                    if (question == "fail")
+                        throw new HttpRequestException("private");
+                    if (question == "timeout")
+                        throw new TimeoutException();
+                    Assert.DoesNotContain(options?.Tools ?? [], t => t.Name == "CancelOrder");
+                    if (!messages.Last().Text.Contains("next_speaker"))
+                        return new(ChatRole.Assistant, answer);
+
+                    var stalled = question == "stall";
+                    var done = ++updates > 1 && !stalled;
+                    return new(ChatRole.Assistant, System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        is_request_satisfied = new { reason = "Evidence checked", answer = done },
+                        is_in_loop = new { reason = "Repeated lookup", answer = stalled },
+                        is_progress_being_made = new { reason = "Checking references", answer = !stalled },
+                        next_speaker = new { reason = "Policies", answer = "PolicyAgent" },
+                        instruction_or_question = new { reason = "Verify", answer = "Check cancellation policies." }
+                    }));
+                }));
+            }));
+        using var client = host.CreateClient();
+        using var response = await client.PostAsJsonAsync(MagenticUrl, new { orderId, question });
+        Assert.Equal(expected, response.StatusCode);
+        if (expected != HttpStatusCode.OK)
+            return;
+
+        var result = await response.Content.ReadFromJsonAsync<InvestigationResult>();
+        Assert.True(searches > 0);
+        Assert.Equal(question == "stall" ? new InvestigationResult(null, 1) : new InvestigationResult(answer, 0), result);
+    }
+
+    [LiveOllama]
+    [Trait("Category", "Ollama")]
+    public async Task LiveOllamaMagentic()
+    {
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services => services.AddScoped(_ => new Microsoft.Agents.AI.TextSearchProvider(
+                (_, _) => Task.FromResult<IEnumerable<Microsoft.Agents.AI.TextSearchProvider.TextSearchResult>>([])))));
+        using var client = host.CreateClient();
+        client.Timeout = TimeSpan.FromMinutes(6);
+        using var response = await client.PostAsJsonAsync(MagenticUrl,
+            new { orderId = 1, question = "What is my order status? Why has it not arrived? Can I cancel it? Report unknowns." });
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<InvestigationResult>();
+        Assert.False(result!.RequiresReview);
+        Assert.True(result.Answer!.Contains("Pending", StringComparison.OrdinalIgnoreCase), result.Answer);
+    }
+
+    private const string GroupChatUrl = "/api/support/ollama/multi-agent/group-chat";
+
+    [Theory]
+    [InlineData(0, "APPROVED", HttpStatusCode.BadRequest, 0)]
+    [InlineData(99, "APPROVED", HttpStatusCode.NotFound, 0)]
+    [InlineData(1, "APPROVED", HttpStatusCode.OK, 2)]
+    [InlineData(1, "REVISE: Missing date.", HttpStatusCode.OK, 4)]
+    public async Task GroupChatOnlyPublishesApprovedAnswers(int orderId, string verdict, HttpStatusCode status, int expectedCalls)
+    {
+        var calls = 0;
+        const string draft = "No delivery guarantee.";
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services => services.AddScoped<IChatClient>(_ => new ScriptedClient((_, _) =>
+                new(ChatRole.Assistant, ++calls % 2 == 1 ? draft : verdict)))));
+        using var client = host.CreateClient();
+        using var response = await client.PostAsJsonAsync(GroupChatUrl, new { orderId, question = "Guaranteed?" });
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal(expectedCalls, calls);
+        if (status == HttpStatusCode.OK)
+        {
+            var result = await response.Content.ReadFromJsonAsync<DeliveryReview>();
+            Assert.Equal(verdict != "APPROVED", result!.RequiresReview);
+            Assert.Equal(verdict == "APPROVED" ? draft : null, result.Answer);
+        }
+    }
+
+    [LiveOllama]
+    [Trait("Category", "Ollama")]
+    public async Task LiveOllamaGroupChat()
+    {
+        var repository = new Repository();
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services => services.AddSingleton<IOrderRepository>(repository)));
+        using var client = host.CreateClient();
+        client.Timeout = TimeSpan.FromMinutes(10);
+        using var response = await client.PostAsJsonAsync(GroupChatUrl,
+            new { orderId = 1, question = "What is my requested delivery date? Include the date in yyyy-MM-dd format. Is it guaranteed?" });
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<DeliveryReview>();
+        Assert.Equal(1, repository.Reads);
+        Assert.False(result!.RequiresReview);
+        Assert.True(result.Answer!.Contains("2026-01-02") &&
+            result.Answer.Contains("not guaranteed", StringComparison.OrdinalIgnoreCase), result.Answer);
+    }
+
+    [LiveOllama]
+    [Trait("Category", "Ollama")]
+    public async Task LiveOllamaHandoff()
+    {
+        var repository = new Repository();
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services => services.AddSingleton<IOrderRepository>(repository)));
+        using var client = host.CreateClient();
+        client.Timeout = TimeSpan.FromMinutes(6);
+        var first = await AskHandoffAsync(client, "Please check my order status. Ask me for the order ID first.");
+        Assert.Contains("order", first.Answer, StringComparison.OrdinalIgnoreCase);
+        var second = await AskHandoffAsync(client, "My order ID is 1.", first.SessionId);
+        Assert.Equal(first.SessionId, second.SessionId);
+        Assert.Contains("Pending", second.Answer, StringComparison.OrdinalIgnoreCase);
+        Assert.True(repository.Reads > 0);
+    }
+
+    private static async Task<AskSupportResponse> AskHandoffAsync(HttpClient client, string message, Guid? sessionId = null)
+    {
+        using var response = await client.PostAsJsonAsync(HandoffUrl, new { message, sessionId });
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<AskSupportResponse>())!;
+    }
+
     private sealed class Repository : IOrderRepository
     {
+        public int Reads { get; private set; }
         public Task<bool> SaveCancellationAsync(Order order, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
         public Task<Order?> GetByIdAsync(int orderId, CancellationToken cancellationToken = default)
-            => Task.FromResult(orderId == 1 ? new Order(1, 1, 1, new(2026, 1, 1), new(2026, 1, 2)) : null);
+        {
+            Reads++;
+            return Task.FromResult(orderId == 1 ? new Order(1, 1, 1, new(2026, 1, 1), new(2026, 1, 2)) : null);
+        }
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)

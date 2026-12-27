@@ -6,25 +6,79 @@ using Northwind.Application.AI.Workflows;
 
 namespace Northwind.Api.Controllers;
 
+// Routes support requests to the selected workflow and provider.
 [ApiController]
 [Route("api/support")]
 public sealed class SupportController : ControllerBase
 {
+    // Starts an investigation into a customer's order question.
+    [HttpPost("ollama/multi-agent/magentic")]
+    public async Task<ActionResult<InvestigationResult>> InvestigateOrder(
+        [FromServices] IOrderInvestigation investigation, [FromBody] DeliveryReviewRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await investigation.AskAsync(request.OrderId, request.Question, cancellationToken);
+            return result is null ? NotFound() : Ok(result);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            ex.GetBaseException() is OperationCanceledException or TimeoutException)
+        {
+            return Problem(statusCode: 504, title: "The order investigation timed out.");
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Problem(statusCode: 503, title: "The order investigation is unavailable.");
+        }
+    }
+
+    // Requests a delivery answer that requires reviewer approval.
+    [HttpPost("ollama/multi-agent/group-chat")]
+    public async Task<ActionResult<DeliveryReview>> ReviewDelivery(
+        [FromServices] IDeliveryReview review, [FromBody] DeliveryReviewRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await review.AskAsync(request.OrderId, request.Question, cancellationToken);
+            return result is null ? NotFound() : Ok(result);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            ex.GetBaseException() is OperationCanceledException or TimeoutException)
+        {
+            return Problem(statusCode: 504, title: "The delivery review timed out.");
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Problem(statusCode: 503, title: "The delivery review is unavailable.");
+        }
+    }
+
+    // Continues the Ollama conversation with the specialist selected by triage.
+    [HttpPost("ollama/multi-agent/handoff")]
+    public Task<ActionResult<AskSupportResponse>> HandoffOllama(
+        [FromKeyedServices("HandoffOllama")] ISupportInquiry agent,
+        [FromBody] AskSupportRequest request,
+        CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
+
+    // Checks cancellation eligibility through Ollama.
     [HttpPost("ollama/workflows/cancellation")]
     public Task<ActionResult<CancellationInquiryResponse>> CancellationOllama(
         [FromServices] ICancellationInquiry inquiry, [FromBody] CancellationInquiryRequest request,
         CancellationToken cancellationToken) => CancellationAsync(inquiry, request, cancellationToken);
 
+    // Checks cancellation eligibility through Foundry.
     [HttpPost("foundry/workflows/cancellation")]
     public Task<ActionResult<CancellationInquiryResponse>> CancellationFoundry(
         [FromKeyedServices("Foundry")] ICancellationInquiry inquiry, [FromBody] CancellationInquiryRequest request,
         CancellationToken cancellationToken) => CancellationAsync(inquiry, request, cancellationToken);
 
+    // Combines order and policy analyses to explain cancellation options through Foundry.
     [HttpPost("foundry/workflows/multi-agent/cancellation")]
     public Task<ActionResult<CancellationInquiryResponse>> MultiAgentCancellationFoundry(
         [FromKeyedServices("MultiAgentFoundry")] ICancellationInquiry inquiry, [FromBody] CancellationInquiryRequest request,
         CancellationToken cancellationToken) => CancellationAsync(inquiry, request, cancellationToken);
 
+    // Runs the cancellation inquiry and pairs the answer with the order ID.
     private async Task<ActionResult<CancellationInquiryResponse>> CancellationAsync(
         ICancellationInquiry inquiry, CancellationInquiryRequest request, CancellationToken cancellationToken)
     {
@@ -44,16 +98,19 @@ public sealed class SupportController : ControllerBase
         }
     }
 
+    // Applies the user's decisions to pending calls in the Ollama session.
     [HttpPost("ollama/approvals")]
     public Task<IActionResult> DecideOllama([FromServices] ICustomerSupportAgent agent,
         [FromBody] ApprovalRequest request, CancellationToken cancellationToken)
         => DecideAsync(agent, request, cancellationToken);
 
+    // Applies the user's decisions to pending calls in the Foundry session.
     [HttpPost("foundry/approvals")]
     public Task<IActionResult> DecideFoundry([FromKeyedServices("Foundry")] ICustomerSupportAgent agent,
         [FromBody] ApprovalRequest request, CancellationToken cancellationToken)
         => DecideAsync(agent, request, cancellationToken);
 
+    // Maps an approval error to an HTTP problem response.
     private ObjectResult ApprovalProblem(ApprovalException exception) => exception.Error switch
     {
         ApprovalError.Expired => Problem(statusCode: 410, title: "Approval expired."),
@@ -63,9 +120,11 @@ public sealed class SupportController : ControllerBase
         _ => Problem(statusCode: 400, title: "Provide one decision per pending approval.")
     };
 
+    // Maps an agent reply to the support API response.
     private static AskSupportResponse ToResponse(SupportReply reply)
         => new(reply.SessionId, reply.Approvals is null ? reply.Answer : null, reply.Approvals);
 
+    // Resumes the session with decisions for pending tool calls.
     private async Task<IActionResult> DecideAsync(ICustomerSupportAgent agent, ApprovalRequest request,
         CancellationToken cancellationToken)
     {
@@ -104,12 +163,14 @@ public sealed class SupportController : ControllerBase
         [FromBody] AskSupportRequest request,
         CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
 
+    // Uses Ollama to look up orders through MCP.
     [HttpPost("mcp/ollama/ask")]
     public Task<ActionResult<AskSupportResponse>> AskMcpOllama(
         [FromKeyedServices("Mcp")] ISupportInquiry agent,
         [FromBody] AskSupportRequest request,
         CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
 
+    // Uses Foundry to look up orders through MCP.
     [HttpPost("mcp/foundry/ask")]
     public Task<ActionResult<AskSupportResponse>> AskMcpFoundry(
         [FromKeyedServices("McpFoundry")] ISupportInquiry agent,
@@ -122,6 +183,7 @@ public sealed class SupportController : ControllerBase
         [FromBody] AskSupportRequest request,
         CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
 
+    // Forwards the message to the selected service and handles unknown sessions.
     private async Task<ActionResult<AskSupportResponse>> AskAsync(
         ISupportInquiry agent,
         [FromBody] AskSupportRequest request,
@@ -187,6 +249,7 @@ public sealed class SupportController : ControllerBase
         [FromBody] AskSupportRequest request,
         CancellationToken cancellationToken) => StreamAsync(agent, request, cancellationToken, structured: true);
 
+    // Requests a typed reply and maps service failures to HTTP responses.
     private async Task<ActionResult<StructuredSupportReply>> StructuredAsync(
         ICustomerSupportAgent agent, AskSupportRequest request, CancellationToken cancellationToken)
     {
@@ -215,6 +278,7 @@ public sealed class SupportController : ControllerBase
         }
     }
 
+    // Streams assistant text and returns session information at the end of the turn.
     private async Task<IActionResult> StreamAsync(
         ICustomerSupportAgent agent, AskSupportRequest request, CancellationToken cancellationToken, bool structured = false)
     {

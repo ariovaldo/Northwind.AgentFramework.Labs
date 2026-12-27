@@ -23,6 +23,31 @@ Content-Type: application/json
 
 {"orderId":10251}
 
+### Aula 09.4 - Magentic investigation (Ollama)
+POST {{host}}/api/support/ollama/multi-agent/magentic
+Content-Type: application/json
+
+{"orderId":10248,"question":"My order has not arrived. What is its status? Why is it late and can I cancel it?"}
+
+### Aula 09.3 - Delivery review (Ollama)
+POST {{host}}/api/support/ollama/multi-agent/group-chat
+Content-Type: application/json
+
+{"orderId":10249,"question":"Is delivery guaranteed on January 17?"}
+
+### Aula 09.2 - Handoff (Ollama)
+# @name handoff
+POST {{host}}/api/support/ollama/multi-agent/handoff
+Content-Type: application/json
+
+{"message":"Please check my order status. Ask me for the order ID first."}
+
+### Continue with the same specialist
+POST {{host}}/api/support/ollama/multi-agent/handoff
+Content-Type: application/json
+
+{"message":"My order ID is 10248.","sessionId":"{{handoff.response.body.$.sessionId}}"}
+
 ### MCP + Ollama (start Northwind.McpServer on port 5090 first)
 POST {{host}}/api/support/mcp/ollama/ask
 Content-Type: application/json

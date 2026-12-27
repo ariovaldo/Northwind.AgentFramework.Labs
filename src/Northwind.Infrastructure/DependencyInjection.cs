@@ -16,6 +16,9 @@ using Northwind.Infrastructure.AI.Agents.Ollama;
 using Northwind.Infrastructure.AI.Configuration;
 using Northwind.Infrastructure.AI.Knowledge;
 using Northwind.Infrastructure.AI.Middleware;
+using Northwind.Infrastructure.AI.MultiAgent.GroupChat;
+using Northwind.Infrastructure.AI.MultiAgent.Handoff;
+using Northwind.Infrastructure.AI.MultiAgent.Magentic;
 using Northwind.Infrastructure.AI.Tools;
 using Northwind.Infrastructure.AI.Workflows;
 using Northwind.Infrastructure.Data;
@@ -88,6 +91,9 @@ public static class DependencyInjection
 
         services.AddMemoryCache();
         services.AddSingleton<SupportAgentSessions>();
+        services.AddKeyedSingleton<ISupportInquiry, HandoffInquiry>("HandoffOllama");
+        services.AddScoped<IDeliveryReview, DeliveryGroupChat>();
+        services.AddScoped<IOrderInvestigation, OrderInvestigation>();
         services.AddScoped<OrderTools>();
         services.AddScoped<AgentMiddleware>();
         services.AddScoped<FunctionCallingMiddleware>();
