@@ -2,6 +2,7 @@ using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Northwind.Infrastructure.AI.Configuration;
 using Northwind.Infrastructure.AI.Instructions;
+using Northwind.Infrastructure.AI.Middleware;
 using Northwind.Infrastructure.AI.Tools;
 
 namespace Northwind.Infrastructure.AI.Agents;
@@ -9,11 +10,19 @@ namespace Northwind.Infrastructure.AI.Agents;
 public sealed class SupportAgentFactory(
     IChatClient chatClient,
     OrderTools orderTools,
-    ConversationOptions settings)
+    ConversationOptions settings,
+    AgentMiddleware middleware,
+    FunctionCallingMiddleware functionMiddleware,
+    ChatClientMiddleware chatMiddleware)
 {
     public AIAgent CreateCustomerSupportAgent(string name = "CustomerSupportAgent")
     {
-        return chatClient.AsAIAgent(new ChatClientAgentOptions
+        var client = chatClient.AsBuilder()
+            .UseOpenTelemetry(sourceName: Observability.DependencyInjection.ChatSource)
+            .Use(chatMiddleware.InvokeAsync)
+            .Build();
+
+        return client.AsAIAgent(new ChatClientAgentOptions
         {
             Name = name,
             Description = "Helps customers with order-related questions.",
@@ -35,6 +44,10 @@ public sealed class SupportAgentFactory(
                     AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync)
                 ]
             }
-        });
+        }).AsBuilder()
+            .UseOpenTelemetry(sourceName: Observability.DependencyInjection.AgentSource)
+            .Use(runFunc: middleware.RunAsync, runStreamingFunc: middleware.RunStreamingAsync)
+            .Use(functionMiddleware.InvokeAsync)
+            .Build();
     }
 }

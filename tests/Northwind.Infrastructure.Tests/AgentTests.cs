@@ -1,16 +1,35 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Northwind.Infrastructure.AI.Configuration;
 using Northwind.Application.Orders;
 using Northwind.Domain.Orders;
 using Northwind.Infrastructure.AI.Agents;
 using Northwind.Infrastructure.AI.Agents.Ollama;
+using Northwind.Infrastructure.AI.Middleware;
 using Northwind.Infrastructure.AI.Tools;
 using Northwind.Infrastructure.Data.Seed;
 
 public class AgentTests
 {
+    internal static SupportAgentFactory CreateFactory(IChatClient client, OrderTools tools, ConversationOptions settings)
+        => new(client, tools, settings,
+            new AgentMiddleware(NullLogger<AgentMiddleware>.Instance),
+            new FunctionCallingMiddleware(NullLogger<FunctionCallingMiddleware>.Instance),
+            new ChatClientMiddleware(NullLogger<ChatClientMiddleware>.Instance));
+
+    internal sealed class TestLogger<T>(List<string>? messages = null) : ILogger<T>
+    {
+        public List<string> Messages { get; } = messages ?? [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
+    }
+
     internal static ConversationOptions Conversation(string strategy = "SlidingWindow", int maxMessages = 10)
         => new() { HistoryStrategy = strategy, MaxMessages = maxMessages };
 
@@ -32,6 +51,7 @@ public class AgentTests
     {
         var repository = new Repository();
         var tools = new OrderTools(new OrderService(repository));
+        string? functionName = null;
         int calls = 0;
         using var client = new ScriptedClient((options, messages) =>
         {
@@ -39,6 +59,7 @@ public class AgentTests
             {
                 Assert.Equal(3, options!.Tools!.Count);
                 var tool = options.Tools.OfType<AIFunction>().Single(t => t.Name.Contains("Details"));
+                functionName = tool.Name;
                 Assert.DoesNotContain("cancellationToken", tool.JsonSchema.ToString());
                 return new(ChatRole.Assistant, [new FunctionCallContent("call1", tool.Name,
                     new Dictionary<string, object?> { ["orderId"] = 10248 })]);
@@ -50,7 +71,11 @@ public class AgentTests
             Assert.Equal("Shipped", json.GetProperty("status").GetString());
             return new(ChatRole.Assistant, [new TextReasoningContent("private"), new TextContent("Ready")]);
         });
-        var factory = new SupportAgentFactory(client, tools, Conversation());
+        var events = new List<string>();
+        var factory = new SupportAgentFactory(client, tools, Conversation(),
+            new AgentMiddleware(new TestLogger<AgentMiddleware>(events)),
+            new FunctionCallingMiddleware(new TestLogger<FunctionCallingMiddleware>(events)),
+            new ChatClientMiddleware(new TestLogger<ChatClientMiddleware>(events)));
         Assert.Equal("CustomerSupportAgent", factory.CreateCustomerSupportAgent().Name);
         using var cache = new MemoryCache(new MemoryCacheOptions());
         var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
@@ -66,6 +91,17 @@ public class AgentTests
         }
         Assert.Equal(2, calls);
         Assert.Equal(1, repository.Reads);
+        var prefix = stream ? "Agent CustomerSupportAgent stream" : "Agent CustomerSupportAgent";
+        Assert.Equal([
+            $"{prefix} started",
+            "Chat client call started",
+            "Chat client call ended",
+            $"Function {functionName} started",
+            $"Function {functionName} ended",
+            "Chat client call started",
+            "Chat client call ended",
+            $"{prefix} ended"
+        ], events);
     }
 
     [Fact]
@@ -97,7 +133,7 @@ public class AgentTests
         using var client = new OllamaSharp.OllamaApiClient(http,
             Environment.GetEnvironmentVariable("AI__Ollama__ModelName") ?? "qwen3.5:2b");
         using var timeout = new CancellationTokenSource(http.Timeout * 3);
-        var agent = new SupportAgentFactory(client, tools, Conversation()).CreateCustomerSupportAgent();
+        var agent = CreateFactory(client, tools, Conversation()).CreateCustomerSupportAgent();
         var response = await agent.RunAsync("What is the status of order 10248?", cancellationToken: timeout.Token);
         Assert.True(repository.Reads > 0);
         Assert.Contains("shipped", response.Text, StringComparison.OrdinalIgnoreCase);
@@ -132,14 +168,20 @@ public class AgentTests
                 {"message":"Shipped","orders":[{"orderId":10248,"status":"Shipped","requestedDeliveryDate":"2026-01-16"}],"followUpSuggestions":[]}
                 """);
         });
-        var factory = new SupportAgentFactory(client, new OrderTools(new OrderService(repository)), Conversation());
+        var functions = new TestLogger<FunctionCallingMiddleware>();
+        var factory = new SupportAgentFactory(client, new OrderTools(new OrderService(repository)), Conversation(),
+            new AgentMiddleware(NullLogger<AgentMiddleware>.Instance), new FunctionCallingMiddleware(functions),
+            new ChatClientMiddleware(NullLogger<ChatClientMiddleware>.Instance));
         var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
         var last = stream ? (await agent.StreamStructuredAsync("Order 10248").ToListAsync()).Last() : null;
         var reply = stream ? null : await agent.AskStructuredAsync("Order 10248");
         var answer = last?.Result ?? reply!.Answer;
         Assert.Equal(new DateOnly(2026, 1, 16), Assert.Single(answer.Orders).RequestedDeliveryDate);
         Assert.Equal(1, repository.Reads);
+        Assert.Equal(2, functions.Messages.Count);
+        functions.Messages.Clear();
         Assert.Equal("OK", (await agent.AskAsync("Next", last?.SessionId ?? reply!.SessionId))!.Answer);
+        Assert.Empty(functions.Messages);
     }
 
     [Theory]
@@ -151,7 +193,7 @@ public class AgentTests
     {
         using var cache = new MemoryCache(new MemoryCacheOptions());
         using var client = new ScriptedClient((_, _) => new(ChatRole.Assistant, json));
-        var factory = new SupportAgentFactory(client, new OrderTools(new OrderService(new Repository())), Conversation());
+        var factory = CreateFactory(client, new OrderTools(new OrderService(new Repository())), Conversation());
         var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
         await Assert.ThrowsAnyAsync<JsonException>(() => agent.AskStructuredAsync("Hello"));
         await Assert.ThrowsAnyAsync<JsonException>(() => agent.StreamStructuredAsync("Hello").ToListAsync().AsTask());

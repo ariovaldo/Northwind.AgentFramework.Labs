@@ -1,12 +1,13 @@
 using Microsoft.Extensions.AI;
 
-internal sealed class ScriptedClient(Func<ChatOptions?, ChatMessage[], ChatMessage> reply) : IChatClient
+// Simulates chat responses for deterministic model interaction tests.
+internal sealed class ScriptedClient(Func<ChatOptions?, ChatMessage[], ChatMessage> reply, UsageDetails? usage = null) : IChatClient
 {
     public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,
         ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(new ChatResponse(reply(options, messages.ToArray())));
+        return Task.FromResult(new ChatResponse(reply(options, messages.ToArray())) { Usage = usage });
     }
 
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,

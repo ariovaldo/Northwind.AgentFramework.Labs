@@ -1,0 +1,132 @@
+{
+  "uid": "northwind-agents",
+  "title": "Northwind · Agentes",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Execuções do agente",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "showPoints": "always"
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(northwind_agent_duration_seconds_count{job=\"Northwind.Api\"})",
+          "legendFormat": "Execuções"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Tokens nas chamadas ao modelo",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "showPoints": "always"
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gen_ai_token_type) (gen_ai_client_token_usage_sum{job=\"Northwind.Api\"} and on (instance) northwind_agent_duration_seconds_count{job=\"Northwind.Api\"})",
+          "legendFormat": "{{gen_ai_token_type}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Duração média do agente",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "showPoints": "always"
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(northwind_agent_duration_seconds_sum{job=\"Northwind.Api\"}) / sum(northwind_agent_duration_seconds_count{job=\"Northwind.Api\"})",
+          "legendFormat": "Agente"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Duração média das chamadas ao modelo",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "showPoints": "always"
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(gen_ai_client_operation_duration_seconds_sum{job=\"Northwind.Api\"}) / sum(gen_ai_client_operation_duration_seconds_count{job=\"Northwind.Api\"})",
+          "legendFormat": "Modelo"
+        }
+      ]
+    }
+  ]
+}

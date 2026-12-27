@@ -11,6 +11,7 @@ using Northwind.Infrastructure.AI.Agents;
 using Northwind.Infrastructure.AI.Agents.Foundry;
 using Northwind.Infrastructure.AI.Agents.Ollama;
 using Northwind.Infrastructure.AI.Configuration;
+using Northwind.Infrastructure.AI.Middleware;
 using Northwind.Infrastructure.AI.Tools;
 using Northwind.Infrastructure.Data;
 using Northwind.Infrastructure.Orders;
@@ -66,10 +67,16 @@ public static class DependencyInjection
         services.AddMemoryCache();
         services.AddSingleton<SupportAgentSessions>();
         services.AddScoped<OrderTools>();
+        services.AddScoped<AgentMiddleware>();
+        services.AddScoped<FunctionCallingMiddleware>();
+        services.AddScoped<ChatClientMiddleware>();
         services.AddScoped(sp => new SupportAgentFactory(
             sp.GetRequiredService<IChatClient>(),
             sp.GetRequiredService<OrderTools>(),
-            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(OllamaOptions.SectionName)));
+            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(OllamaOptions.SectionName),
+            sp.GetRequiredService<AgentMiddleware>(),
+            sp.GetRequiredService<FunctionCallingMiddleware>(),
+            sp.GetRequiredService<ChatClientMiddleware>()));
         services.AddScoped<ICustomerSupportAgent, OllamaCustomerSupportAgent>();
 
         services.AddOptions<FoundryOptions>()
@@ -93,7 +100,10 @@ public static class DependencyInjection
         services.AddKeyedScoped("Foundry", (sp, _) => new SupportAgentFactory(
             sp.GetRequiredKeyedService<IChatClient>("Foundry"),
             sp.GetRequiredService<OrderTools>(),
-            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(FoundryOptions.SectionName)));
+            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(FoundryOptions.SectionName),
+            sp.GetRequiredService<AgentMiddleware>(),
+            sp.GetRequiredService<FunctionCallingMiddleware>(),
+            sp.GetRequiredService<ChatClientMiddleware>()));
         services.AddKeyedScoped<ICustomerSupportAgent, FoundryCustomerSupportAgent>("Foundry");
         return services;
     }

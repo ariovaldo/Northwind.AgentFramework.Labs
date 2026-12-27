@@ -2,14 +2,14 @@
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Aula 03.2 · Structured Output.** Os dois provedores expõem respostas híbridas completas e em streaming.
+**Aula 04.2 · Observabilidade.** Traces, métricas e logs no Aspire e no Grafana LGTM.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
 | `01-agent-fundamentals` | Concluída | Criar e executar um agente com `RunAsync`, definir instruções e consultar pedidos com três ferramentas. |
 | `02-agent-sessions` | Concluída | Manter sessões isoladas e configurar a redução do histórico. |
 | `03-streaming-structured-output` | Implementada | Streaming e respostas híbridas. Validação com modelos reais pendente. |
-| `04-middleware-observability` | Planejada | Middleware e observabilidade. |
+| `04-middleware-observability` | Em andamento | 04.1 concluída. 04.2 implementada com validação local e cliente simulado. |
 | `05-human-in-the-loop` | Planejada | Aprovação humana. |
 | `06-embeddings-rag` | Planejada | Embeddings e RAG. |
 | `07-advanced-tools-mcp` | Planejada | Ferramentas avançadas e MCP. |
@@ -86,7 +86,83 @@ Exemplo de resposta possível.
 
 O método `Validate` verifica campos obrigatórios, status, identificadores e datas. JSON inválido ou campos incompatíveis geram HTTP 502 antes do início da resposta ou `error` com código `invalid_response` após o primeiro fragmento. Descarte os fragmentos sem `done`. A validação de formato não compara os valores com o banco.
 
-**Próximo exercício** — validar os quatro cenários nos dois provedores antes de iniciar a Aula 04.
+A validação dos quatro cenários com modelos reais ainda é parcial. O exercício da Aula 04.1.4 inclui uma resposta estruturada do Foundry.
+
+### Aula 04.1.1 · Agent Middleware
+
+Como no [exemplo .NET da Microsoft](https://learn.microsoft.com/en-us/agent-framework/agents/middleware/?pivots=programming-language-csharp), `SupportAgentFactory` usa `AsBuilder().Use(...).Build()` para envolver a execução inteira do agente. O [AgentMiddleware](src/Northwind.Infrastructure/AI/Middleware/AgentMiddleware.cs) usa `ILogger<AgentMiddleware>` para registrar o nome do agente no início e no fim, sem gravar o conteúdo da conversa. O bloco `finally` também roda em caso de falha, cancelamento ou descarte antecipado do enumerador. Por isso, `ended` indica encerramento e não garante sucesso.
+
+1. Depure o teste `RunsAgentAndReturnsStructuredResultToModel` com `stream` falso e verdadeiro. O cliente simulado recebe duas chamadas e a ferramenta consulta o pedido uma vez. Confira em `events` que a execução do agente gera apenas um par de mensagens.
+2. Em `RunAsync`, inspecione `messages` e `response`. Em `RunStreamingAsync`, pare no `yield return` para ver cada atualização seguir para o consumidor sem acumular a resposta. Em `SharesHistoryAndReleasesSessionAfterInterruptedStream`, observe o `finally` após cancelar.
+3. Execute `StructuredTurnUsesSchemaToolsAndSharedHistory` para verificar que o schema e o histórico continuam funcionando nos dois modos. Esses exercícios usam apenas testes locais.
+
+### Aula 04.1.2 · Function Calling Middleware
+
+Em `SupportAgentFactory`, `.Use(functionMiddleware.InvokeAsync)` registra um único método para as três ferramentas, inclusive em streaming. Como no [exemplo .NET da Microsoft](https://learn.microsoft.com/en-us/agent-framework/agents/middleware/?pivots=programming-language-csharp), o framework fornece o contexto da invocação e o delegado `next` que dá continuidade à chamada.
+
+1. Depure `RunsAgentAndReturnsStructuredResultToModel` nos dois modos. Em [FunctionCallingMiddleware](src/Northwind.Infrastructure/AI/Middleware/FunctionCallingMiddleware.cs), pare antes de `await next(context, cancellationToken)` e examine `context.Function.Name` e `context.Arguments`. Confira o pedido 10248.
+2. Em `return result`, inspecione o resultado enviado de volta ao framework. O logger registra apenas o nome da ferramenta e o início e fim da invocação. O `finally` também roda quando a chamada falha.
+3. Em `StructuredTurnUsesSchemaToolsAndSharedHistory`, compare a consulta estruturada com a mensagem seguinte, `Next`. A primeira gera dois registros de função. A segunda recebe uma resposta direta do cliente simulado e não gera nenhum.
+
+### Aula 04.1.3 · Chat Client Middleware
+
+Em `SupportAgentFactory`, o builder do cliente registra [ChatClientMiddleware](src/Northwind.Infrastructure/AI/Middleware/ChatClientMiddleware.cs) antes de criar o agente. A sobrecarga compartilhada de `ChatClientBuilder.Use` executa o mesmo método nos fluxos convencional e streaming. O middleware repassa mensagens, opções e cancelamento a `next` e registra o início e o fim de cada chamada. O redutor de sumarização continua usando o cliente original, portanto suas chamadas ficam fora desses logs.
+
+### Aula 04.1.4 · Integração e revisão
+
+Depure `RunsAgentAndReturnsStructuredResultToModel` em ambos os modos e examine `events`. O teste verifica a ordem dos oito registros. O agente inicia, o cliente recebe uma solicitação de ferramenta do modelo simulado, a ferramenta consulta o pedido e o cliente envia o resultado ao modelo para obter a resposta final. O agente então encerra a execução. Cada chamada ao cliente gera um par de registros, independentemente do número de fragmentos.
+
+Os três middlewares registram somente início e fim, sem incluir mensagens, argumentos ou resultados. O tratamento das exceções específicas do Foundry continua no adaptador do provedor.
+
+Na validação com o Foundry, os logs mostraram uma chamada a `GetOrderStatus` em streaming e duas chamadas a `GetOrderDetails` na execução convencional. A resposta estruturada retornou os pedidos 10248 (`Shipped`) e 10249 (`Pending`).
+
+### Aula 04.2 · Observabilidade
+
+O [Agent Framework](https://learn.microsoft.com/en-us/agent-framework/agents/observability) cria spans e métricas com `UseOpenTelemetry` em `SupportAgentFactory`. A versão 1.19.0 instrumenta automaticamente o cliente quando ele ainda não foi instrumentado. Aqui registramos o cliente explicitamente com outra fonte para separar as métricas. A [configuração da Infrastructure](src/Northwind.Infrastructure/Observability/DependencyInjection.cs) registra as fontes e medidores `Northwind.AI` e `Northwind.Chat`, instrumenta o ASP.NET Core e exporta traces, métricas e logs do `ILogger` por OTLP/gRPC. A Api chama `AddObservability` separadamente de `AddInfrastructure`.
+
+#### 04.2.1 · Dashboards locais
+
+Na raiz de Northwind, com Docker Desktop em modo Linux, execute os comandos abaixo. O perfil `observability` é opcional. Selecionar os serviços pelo nome mantém o SQL parado se ele ainda não estiver em execução.
+
+```powershell
+docker compose up -d aspire grafana
+docker compose ps aspire grafana
+docker compose logs aspire
+```
+
+| Serviço | Interface local | OTLP gRPC | OTLP HTTP |
+|---|---|---|---|
+| [Aspire standalone](https://aspire.dev/dashboard/standalone/) | [Aspire](http://127.0.0.1:18888) | 4317 | 4318 |
+| [Grafana LGTM](https://grafana.com/docs/opentelemetry/docker-lgtm/) | [Grafana](http://127.0.0.1:3000) | 14317 | 14318 |
+
+Use o token mostrado nos logs do Aspire para entrar e mantenha-o privado. As portas estão restritas ao loopback. Trate os dados como temporários de desenvolvimento.
+
+#### 04.2.2 · Exportação e teste sem modelo
+
+Execute `dotnet test --filter FullyQualifiedName~ObservabilityTests` para inspecionar spans e medições em memória sem Docker. Para enviar uma consulta sintética do agente `NorthwindDemo` aos dois dashboards, aguarde a inicialização dos containers e use os comandos abaixo.
+
+```powershell
+$env:NORTHWIND_OTLP = "1"
+try {
+    dotnet test tests/Northwind.Infrastructure.Tests --filter Category=Dashboards
+} finally {
+    Remove-Item Env:NORTHWIND_OTLP
+}
+```
+
+O teste usa cliente e repositório simulados. A conclusão do envio pelo SDK não garante a ingestão. Confira os registros nas interfaces. Para habilitar a exportação da Api em Development, use `$env:Observability__Enabled = "true"` antes de iniciar a Api. Remova a variável e reinicie para voltar ao padrão desativado. Os destinos estão em [appsettings.Development.json](src/Northwind.Api/appsettings.Development.json). Para testar só um dashboard, inicie o serviço pelo nome e deixe vazio o endereço do outro. No teste opcional, use `NORTHWIND_OTLP` com o valor `Aspire` ou `Grafana` para enviar a apenas um dos destinos locais e `1` para ambos.
+
+#### 04.2.3 e 04.2.4 · Tracing e correlação
+
+No Aspire, abra Traces e localize a operação `invoke_agent`. No Grafana, use Explore com Tempo e procure pelo mesmo TraceId. Compare os spans de duas operações `chat` com o span intermediário `execute_tool GetOrderStatus`. A duração do span mede o tempo da ferramenta. Na Api há também um span HTTP. O teste sintético chama o agente diretamente.
+
+Compare os registros estruturados dos middlewares em Logs no Aspire e no Loki pelo Grafana. O TraceId agrupa uma execução e o SpanId identifica a operação ativa. O SessionId pode atravessar várias execuções. A captura de conteúdo sensível da IA fica desativada. As chamadas diretas do redutor de sumarização ficam fora da instrumentação do agente.
+
+#### 04.2.5 e 04.2.6 · Duração, tokens e painel
+
+No Aspire, inspecione `gen_ai.client.operation.duration` e `gen_ai.client.token.usage`. A consulta simulada usa 17 tokens de entrada e 3 de saída em cada chamada. O agente agrega 34 e 6. Confira os totais nos atributos do span `invoke_agent`. As duas bibliotecas rotulam as métricas como `chat`. Para evitar contar tokens duas vezes, uma View do SDK preserva apenas a duração do agente como `northwind.agent.duration` e mantém as métricas do cliente, incluindo tokens. Provedores reais podem omitir esses dados.
+
+No Grafana, abra [Northwind · Agentes](http://127.0.0.1:3000/d/northwind-agents). O painel usa as séries acumuladas do processo para mostrar execuções, tokens e duração média. Aguarde a exportação periódica ao usar a Api. Para encerrar apenas os dashboards, execute `docker compose stop aspire grafana`.
 
 ### Configuração dos provedores
 
@@ -118,7 +194,7 @@ Use a local development database with synthetic orders only.
 
 ## Optional separate SQL Server for a fresh environment
 
-Install the .NET 10 SDK and Docker Desktop with Linux containers. Use SQL Server Developer only for development and testing. Review the [SQL Server container terms and prerequisites](https://learn.microsoft.com/en-us/sql/linux/quickstart-install-connect-docker?view=sql-server-ver17) before starting. Compose accepts the EULA.
+Install the .NET 10 SDK and Docker Desktop with Linux containers. Use SQL Server Developer only for development and testing. Review the [SQL Server container terms and prerequisites](https://learn.microsoft.com/en-us/sql/linux/quickstart-install-connect-docker?view=sql-server-ver17) before starting. Compose accepts the EULA. Set MSSQL_SA_PASSWORD before creating the SQL container. Only SQL Server requires this variable, so dashboard commands can run without it.
 
 ```powershell
 dotnet restore

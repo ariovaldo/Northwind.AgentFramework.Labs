@@ -41,7 +41,7 @@ public class SessionTests
         });
         ICustomerSupportAgent CreateAgent()
         {
-            var factory = new SupportAgentFactory(client, CreateTools(), settings);
+            var factory = AgentTests.CreateFactory(client, CreateTools(), settings);
             return expectSummary
                 ? new FoundryCustomerSupportAgent(factory, sessions)
                 : new OllamaCustomerSupportAgent(factory, sessions);
@@ -76,12 +76,12 @@ public class SessionTests
             Assert.Single(questions);
             return new(ChatRole.Assistant, "Shipped");
         });
-        OllamaCustomerSupportAgent CreateAgent() => new(new SupportAgentFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
+        OllamaCustomerSupportAgent CreateAgent() => new(AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
         var first = await CreateAgent().AskAsync("Status of 10248?");
         var other = await CreateAgent().AskAsync("Status of 10250?");
         Assert.NotEqual(first!.SessionId, other!.SessionId);
         var foundry = new FoundryCustomerSupportAgent(
-            new SupportAgentFactory(client, CreateTools(), AgentTests.Conversation("Summarization")), sessions);
+            AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation("Summarization")), sessions);
         Assert.Null(await foundry.AskAsync("Hello", first.SessionId));
         var reply = await CreateAgent().AskAsync("What is its requested delivery date?", first.SessionId);
         Assert.Equal(first.SessionId, reply!.SessionId);
@@ -95,7 +95,7 @@ public class SessionTests
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
         using var client = new ScriptedClient((_, _) => new(ChatRole.Assistant, "OK"));
         var agent = new FoundryCustomerSupportAgent(
-            new SupportAgentFactory(client, CreateTools(), AgentTests.Conversation("Summarization")), new SupportAgentSessions(cache));
+            AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation("Summarization")), new SupportAgentSessions(cache));
         var id = (await agent.AskAsync("Hello"))!.SessionId;
         clock.UtcNow = clock.UtcNow.AddMinutes(29);
         Assert.NotNull(await agent.AskAsync("Second", id));
@@ -122,7 +122,7 @@ public class SessionTests
             return new(ChatRole.Assistant, "OK");
         });
         var sessions = new SupportAgentSessions(cache);
-        OllamaCustomerSupportAgent CreateAgent() => new(new SupportAgentFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
+        OllamaCustomerSupportAgent CreateAgent() => new(AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
         var id = (await CreateAgent().AskAsync("Hello"))!.SessionId;
         var busy = Task.Run(() => CreateAgent().AskAsync("Busy", id));
         try
@@ -153,7 +153,7 @@ public class SessionTests
             history = messages;
             return new(ChatRole.Assistant, "Shipped");
         });
-        var factory = new SupportAgentFactory(client, CreateTools(), AgentTests.Conversation());
+        var factory = AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation());
         var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
         var first = await agent.StreamAsync("Order 10248").ToListAsync();
         var id = first.First().SessionId;
