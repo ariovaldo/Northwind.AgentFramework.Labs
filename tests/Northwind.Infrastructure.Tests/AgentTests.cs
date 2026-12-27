@@ -1,0 +1,96 @@
+using System.Text.Json;
+using Microsoft.Extensions.AI;
+using Northwind.Application.Orders;
+using Northwind.Domain.Orders;
+using Northwind.Infrastructure.AI.Agents;
+using Northwind.Infrastructure.AI.Agents.Ollama;
+using Northwind.Infrastructure.AI.Tools;
+using Northwind.Infrastructure.Data.Seed;
+
+public class AgentTests
+{
+    internal sealed class Repository : IOrderRepository
+    {
+        public int Reads { get; private set; }
+
+        public Task<Order?> GetByIdAsync(int orderId, CancellationToken cancellationToken = default)
+        {
+            Reads++;
+            return Task.FromResult(OrderSeedData.Orders.SingleOrDefault(o => o.Id == orderId));
+        }
+    }
+
+    [Fact]
+    public async Task RunsAgentAndReturnsStructuredResultToModel()
+    {
+        var repository = new Repository();
+        var tools = new OrderTools(new OrderService(repository));
+        int calls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            if (++calls == 1)
+            {
+                Assert.Equal(3, options!.Tools!.Count);
+                var tool = options.Tools.OfType<AIFunction>().Single(t => t.Name.Contains("Details"));
+                Assert.DoesNotContain("cancellationToken", tool.JsonSchema.ToString());
+                return new(ChatRole.Assistant, [new FunctionCallContent("call1", tool.Name,
+                    new Dictionary<string, object?> { ["orderId"] = 10248 })]);
+            }
+            var result = Assert.Single(messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>());
+            Assert.Null(result.Exception);
+            var json = Assert.IsType<JsonElement>(result.Result);
+            Assert.Equal(10248, json.GetProperty("orderId").GetInt32());
+            Assert.Equal("Shipped", json.GetProperty("status").GetString());
+            return new(ChatRole.Assistant, "Ready");
+        });
+        var factory = new SupportAgentFactory(client, tools);
+        Assert.Equal("CustomerSupportAgent", factory.CreateCustomerSupportAgent().Name);
+        Assert.Equal("Ready", await new OllamaCustomerSupportAgent(factory).AskAsync("Details of order 10248"));
+        Assert.Equal(2, calls);
+        Assert.Equal(1, repository.Reads);
+    }
+
+    [Fact]
+    public async Task ToolsDelegateAndHandleMissingOrders()
+    {
+        var repository = new Repository();
+        var tools = new OrderTools(new OrderService(repository));
+        Assert.Equal("Pending", await tools.GetOrderStatusAsync(10249));
+        Assert.Equal("2026-01-17", await tools.GetRequestedDeliveryDateAsync(10249));
+        Assert.Equal("Order not found", await tools.GetOrderStatusAsync(0));
+        Assert.Equal("Order not found", await tools.GetRequestedDeliveryDateAsync(0));
+        Assert.Null(await tools.GetOrderDetailsAsync(0));
+        Assert.Equal(5, repository.Reads);
+    }
+
+    [LiveFact]
+    [Trait("Category", "Ollama")]
+    public async Task LiveModelRequestsAnOrder()
+    {
+        var repository = new Repository();
+        var tools = new OrderTools(new OrderService(repository));
+        var endpoint = Environment.GetEnvironmentVariable("AI__Ollama__Endpoint")
+            ?? throw new InvalidOperationException("Set AI__Ollama__Endpoint for the live test.");
+        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+        {
+            BaseAddress = new Uri(endpoint),
+            Timeout = TimeSpan.FromSeconds(int.Parse(Environment.GetEnvironmentVariable("AI__Ollama__TimeoutSeconds") ?? "300"))
+        };
+        using var client = new OllamaSharp.OllamaApiClient(http,
+            Environment.GetEnvironmentVariable("AI__Ollama__ModelName") ?? "qwen3.5:2b");
+        using var timeout = new CancellationTokenSource(http.Timeout * 3);
+        var agent = new SupportAgentFactory(client, tools).CreateCustomerSupportAgent();
+        var response = await agent.RunAsync("What is the status of order 10248?", cancellationToken: timeout.Token);
+        Assert.True(repository.Reads > 0);
+        Assert.Contains("shipped", response.Text, StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+public sealed class LiveFactAttribute : FactAttribute
+{
+    public LiveFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("NORTHWIND_LIVE") != "1")
+            Skip = "Set NORTHWIND_LIVE=1 to run against Ollama.";
+    }
+}
