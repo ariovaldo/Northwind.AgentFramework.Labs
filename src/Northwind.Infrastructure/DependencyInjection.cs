@@ -4,6 +4,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.Options;
 using Northwind.Application.AI.Agents;
 using Northwind.Application.Orders;
@@ -11,6 +13,7 @@ using Northwind.Infrastructure.AI.Agents;
 using Northwind.Infrastructure.AI.Agents.Foundry;
 using Northwind.Infrastructure.AI.Agents.Ollama;
 using Northwind.Infrastructure.AI.Configuration;
+using Northwind.Infrastructure.AI.Knowledge;
 using Northwind.Infrastructure.AI.Middleware;
 using Northwind.Infrastructure.AI.Tools;
 using Northwind.Infrastructure.Data;
@@ -71,6 +74,16 @@ public static class DependencyInjection
                 .ValidateOnStart();
         }
 
+        services.AddScoped<IEmbeddingGenerator<string, Embedding<float>>>(sp =>
+            new OllamaApiClient(sp.GetRequiredService<HttpClient>(), "qwen3-embedding:0.6b"));
+        services.AddScoped(sp => new PolicyIngestion(
+            configuration.GetConnectionString("Northwind")
+                ?? throw new InvalidOperationException("Set ConnectionStrings__Northwind."),
+            sp.GetRequiredService<IEmbeddingGenerator<string, Embedding<float>>>()));
+        services.AddScoped(sp => PolicyContext.Create(
+            sp.GetRequiredService<PolicyIngestion>().SearchAsync,
+            sp.GetRequiredService<ILogger<PolicyIngestion>>()));
+
         services.AddMemoryCache();
         services.AddSingleton<SupportAgentSessions>();
         services.AddScoped<OrderTools>();
@@ -83,7 +96,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(OllamaOptions.SectionName),
             sp.GetRequiredService<AgentMiddleware>(),
             sp.GetRequiredService<FunctionCallingMiddleware>(),
-            sp.GetRequiredService<ChatClientMiddleware>()));
+            sp.GetRequiredService<ChatClientMiddleware>(),
+            sp.GetRequiredService<TextSearchProvider>()));
         services.AddScoped<ICustomerSupportAgent, OllamaCustomerSupportAgent>();
 
         services.AddOptions<FoundryOptions>()
@@ -110,7 +124,8 @@ public static class DependencyInjection
             sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(FoundryOptions.SectionName),
             sp.GetRequiredService<AgentMiddleware>(),
             sp.GetRequiredService<FunctionCallingMiddleware>(),
-            sp.GetRequiredService<ChatClientMiddleware>()));
+            sp.GetRequiredService<ChatClientMiddleware>(),
+            sp.GetRequiredService<TextSearchProvider>()));
         services.AddKeyedScoped<ICustomerSupportAgent, FoundryCustomerSupportAgent>("Foundry");
         return services;
     }

@@ -4,7 +4,9 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Agents.AI;
 
+// Exercises investigation, review and handoff workflows with remote models.
 public class RemoteModelTests
 {
     private sealed class OfflineHandler(string failure) : HttpMessageHandler
@@ -40,6 +42,9 @@ public class RemoteModelTests
             builder.UseSetting("Database:ApplyMigrations", "false");
             builder.UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind");
             builder.UseSetting("AI:Ollama:ModelName", "test-model");
+            builder.ConfigureServices(services => services.AddScoped(_ =>
+                new TextSearchProvider((_, _) =>
+                    Task.FromResult<IEnumerable<TextSearchProvider.TextSearchResult>>([]))));
             builder.ConfigureServices(services => services.AddSingleton(_ =>
                 new HttpClient(handler) { BaseAddress = new Uri("http://test.invalid") }));
         });

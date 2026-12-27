@@ -13,9 +13,10 @@ public sealed class SupportAgentFactory(
     ConversationOptions settings,
     AgentMiddleware middleware,
     FunctionCallingMiddleware functionMiddleware,
-    ChatClientMiddleware chatMiddleware)
+    ChatClientMiddleware chatMiddleware,
+    TextSearchProvider? policies = null)
 {
-    public AIAgent CreateCustomerSupportAgent(string name = "CustomerSupportAgent")
+    public AIAgent CreateCustomerSupportAgent(string name = "CustomerSupportAgent", bool includePolicies = true)
     {
         var client = chatClient.AsBuilder()
             .UseOpenTelemetry(sourceName: Observability.DependencyInjection.ChatSource)
@@ -25,7 +26,8 @@ public sealed class SupportAgentFactory(
         return client.AsAIAgent(new ChatClientAgentOptions
         {
             Name = name,
-            Description = "Helps customers with order-related questions.",
+            Description = "Helps customers with Northwind orders and policies.",
+            AIContextProviders = includePolicies && policies is not null ? [policies] : [],
             ChatHistoryProvider = new InMemoryChatHistoryProvider(new InMemoryChatHistoryProviderOptions
             {
 #pragma warning disable MEAI001 // Both native history reducers are experimental in Microsoft.Extensions.AI 10.11.1.

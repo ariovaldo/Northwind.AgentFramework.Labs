@@ -1,6 +1,9 @@
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Internal;
+using Microsoft.Extensions.Logging.Abstractions;
+using Northwind.Infrastructure.AI.Knowledge;
 using Northwind.Application.AI.Agents;
 using Northwind.Application.Orders;
 using Northwind.Infrastructure.AI.Agents;
@@ -8,6 +11,7 @@ using Northwind.Infrastructure.AI.Agents.Foundry;
 using Northwind.Infrastructure.AI.Agents.Ollama;
 using Northwind.Infrastructure.AI.Tools;
 
+// Tests history, expiration and concurrent turns within a session.
 public class SessionTests
 {
     private sealed class Clock : TimeProvider, ISystemClock
@@ -39,8 +43,14 @@ public class SessionTests
                 ? """{"message":"Shipped","orders":[],"followUpSuggestions":[]}"""
                 : "Shipped");
         });
+        var searches = new List<string>();
         OllamaCustomerSupportAgent CreateAgent() =>
-            new(AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
+            new(AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation(),
+                PolicyContext.Create((query, _, _) =>
+                {
+                    searches.Add(query);
+                    return Task.FromResult<IReadOnlyList<PolicyMatch>>([]);
+                }, NullLogger.Instance)), sessions);
 
         var agent = CreateAgent();
         const string message = "Cancel 10248";
@@ -73,6 +83,7 @@ public class SessionTests
         var resumed = await CreateAgent().DecideAsync(id, decisions, default);
         Assert.Equal(id, resumed!.SessionId);
         Assert.Equal("Shipped", structured ? resumed.Result!.Message : resumed.Answer);
+        Assert.Equal(message, Assert.Single(searches));
         Assert.Equal(ApprovalError.Duplicate, (await Assert.ThrowsAsync<ApprovalException>(
             () => agent.DecideAsync(id, decisions, default))).Error);
         Assert.Equal(2, calls);
@@ -222,6 +233,59 @@ public class SessionTests
         var reply = await CreateAgent().AskAsync("What is its requested delivery date?", first.SessionId);
         Assert.Equal(first.SessionId, reply!.SessionId);
         Assert.Equal("2026-01-16", reply.Answer);
+    }
+
+    [Theory]
+    [InlineData(0, false, false, false)]
+    [InlineData(1, false, true, false)]
+    [InlineData(2, false, true, false)]
+    [InlineData(1, true, false, true)]
+    [InlineData(2, true, true, true)]
+    public async Task PolicySearchMemoryIsSeparateFromChatHistory(
+        int limit, bool includeAssistant, bool expectQuestion, bool expectAnswer)
+    {
+        const string first = "What is your cancellation policy?";
+        const string answer = "Pending orders can be cancelled.";
+        const string followUp = "And what if it has already shipped?";
+        var queries = new List<string>();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var sessions = new SupportAgentSessions(cache);
+        using var client = new ScriptedClient((_, messages) =>
+        {
+            if (queries.Count == 3)
+            {
+                Assert.Contains(messages, m => m.Role == ChatRole.User && m.Text == first);
+                Assert.Contains(messages, m => m.Role == ChatRole.Assistant && m.Text == answer);
+            }
+            return new(ChatRole.Assistant, answer);
+        });
+
+        OllamaCustomerSupportAgent CreateAgent()
+        {
+            var provider = new TextSearchProvider((query, _) =>
+            {
+                queries.Add(query);
+                return Task.FromResult<IEnumerable<TextSearchProvider.TextSearchResult>>([]);
+            }, new TextSearchProviderOptions
+            {
+                RecentMessageMemoryLimit = limit,
+                RecentMessageRolesIncluded = includeAssistant ? [ChatRole.User, ChatRole.Assistant] : null
+            });
+            return new(AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation(), provider), sessions);
+        }
+
+        var opening = await CreateAgent().AskAsync(first);
+        await CreateAgent().AskAsync(followUp);
+        await CreateAgent().AskAsync(followUp, opening!.SessionId);
+
+        Assert.Equal(3, queries.Count);
+        Assert.Equal(first, queries[0]);
+        Assert.Equal(followUp, queries[1]);
+        Assert.EndsWith(followUp, queries[2]);
+        Assert.Equal(expectQuestion, queries[2].Contains(first));
+        Assert.Equal(expectAnswer, queries[2].Contains(answer));
+        if (limit == 0)
+            Assert.Equal(followUp, queries[2]);
     }
 
     [Fact]

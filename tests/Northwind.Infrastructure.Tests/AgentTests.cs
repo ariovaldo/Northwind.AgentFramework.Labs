@@ -9,16 +9,18 @@ using Northwind.Domain.Orders;
 using Northwind.Infrastructure.AI.Agents;
 using Northwind.Infrastructure.AI.Agents.Ollama;
 using Northwind.Infrastructure.AI.Middleware;
+using Northwind.Infrastructure.AI.Knowledge;
 using Northwind.Infrastructure.AI.Tools;
 using Northwind.Infrastructure.Data.Seed;
 
 public class AgentTests
 {
-    internal static SupportAgentFactory CreateFactory(IChatClient client, OrderTools tools, ConversationOptions settings)
+    internal static SupportAgentFactory CreateFactory(IChatClient client, OrderTools tools, ConversationOptions settings,
+        Microsoft.Agents.AI.TextSearchProvider? policies = null)
         => new(client, tools, settings,
             new AgentMiddleware(NullLogger<AgentMiddleware>.Instance),
             new FunctionCallingMiddleware(NullLogger<FunctionCallingMiddleware>.Instance),
-            new ChatClientMiddleware(NullLogger<ChatClientMiddleware>.Instance));
+            new ChatClientMiddleware(NullLogger<ChatClientMiddleware>.Instance), policies);
 
     internal sealed class TestLogger<T>(List<string>? messages = null) : ILogger<T>
     {
@@ -45,6 +47,45 @@ public class AgentTests
             Reads++;
             return Task.FromResult(OrderSeedData.Orders.SingleOrDefault(o => o.Id == orderId));
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GroundsOrderQuestionWithPolicy(bool stream)
+    {
+        const string question = "Can I cancel order 10248?";
+        const string policy = "Shipped orders cannot be cancelled.";
+        var queries = new List<string>();
+        var provider = PolicyContext.Create((query, top, token) =>
+        {
+            queries.Add(query);
+            return Task.FromResult<IReadOnlyList<PolicyMatch>>(
+                [new("cancellation.md", "Shipped orders", policy, 0.9)]);
+        }, NullLogger.Instance);
+        var repository = new Repository();
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            var context = string.Join("\n", messages.Select(m => m.Text));
+            Assert.Contains("cancellation.md", context);
+            Assert.Contains("Shipped orders", context);
+            Assert.Contains(policy, context);
+            if (messages.Any(m => m.Role == ChatRole.Tool))
+                return new(ChatRole.Assistant, "Shipped [cancellation.md]");
+
+            var tool = options!.Tools!.OfType<AIFunction>().Single(t => t.Name.Contains("Status"));
+            return new(ChatRole.Assistant, [new FunctionCallContent("status", tool.Name,
+                new Dictionary<string, object?> { ["orderId"] = 10248 })]);
+        });
+        var factory = CreateFactory(client, new OrderTools(new OrderService(repository)), Conversation(), provider);
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
+        var answer = stream
+            ? string.Concat((await agent.StreamAsync(question).ToListAsync()).Select(p => p.Answer))
+            : (await agent.AskAsync(question))!.Answer;
+        Assert.Equal("Shipped [cancellation.md]", answer);
+        Assert.Equal(question, Assert.Single(queries));
+        Assert.Equal(1, repository.Reads);
     }
 
     [Theory]
@@ -105,6 +146,24 @@ public class AgentTests
             "Chat client call ended",
             $"{prefix} ended"
         ], events);
+    }
+
+    [Fact]
+    public async Task KeepsOrderToolsAvailableWhenPolicySearchFails()
+    {
+        var logger = new TestLogger<PolicyIngestion>();
+        var provider = PolicyContext.Create((_, _, _) => throw new HttpRequestException("private"), logger);
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            Assert.Equal(4, options!.Tools!.Count);
+            Assert.DoesNotContain(messages, m => m.Text.Contains("private"));
+            return new(ChatRole.Assistant, "Ready");
+        });
+        var factory = CreateFactory(client, new OrderTools(new OrderService(new Repository())), Conversation(), provider);
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
+        Assert.Equal("Ready", (await agent.AskAsync("Order 10248?"))!.Answer);
+        Assert.DoesNotContain("private", Assert.Single(logger.Messages));
     }
 
     [Fact]

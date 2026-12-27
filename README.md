@@ -1,8 +1,10 @@
 # Northwind
 
+Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar as políticas com Ollama](#como-indexar-as-políticas-com-ollama).
+
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Aula 05.3 · Aprovação humana pela API.** Retomada da conversa validada localmente com clientes simulados.
+**Aula 06.4 concluída · RAG integrado ao SupportAgent.** Validamos o fluxo com clientes simulados e com Ollama e SQL Server reais. As citações ainda variam entre execuções.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
@@ -11,7 +13,7 @@
 | `03-streaming-structured-output` | Implementada | Streaming e respostas híbridas. Validação com modelos reais pendente. |
 | `04-middleware-observability` | Em andamento | 04.1 concluída. 04.2 implementada com validação local e cliente simulado. |
 | `05-human-in-the-loop` | Implementada | 05.1 a 05.3 validadas localmente. Próximo exercício · Revisar o fluxo HTTP com um provedor real. |
-| `06-embeddings-rag` | Planejada | Embeddings e RAG. |
+| `06-embeddings-rag` | Concluída | 06.4 · RAG integrado ao SupportAgent. A 06.3.2 · Knowledge Management API permanece adiada. |
 | `07-advanced-tools-mcp` | Planejada | Ferramentas avançadas e MCP. |
 | `08-workflows` | Planejada | Workflows. |
 | `09-multi-agent-systems` | Planejada | Colaboração entre agentes. |
@@ -209,6 +211,248 @@ O semáforo protege a decisão dentro de uma instância. A API consome o lote an
 
 Depure `ResumesApprovalAcrossRequests` e `ValidatesEntireBatchBeforeResuming` sem provedor externo. Em `SupportAgentSessions`, acompanhe `Capture` e `Resolve`. Os logs registram solicitações, decisões e expirações detectadas no próximo acesso. Compare com o log de execução da ferramenta no middleware.
 
+### Aula 06.1 · Embeddings Fundamentals
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter EmbeddingTests` e depure [EmbeddingTests.cs](tests/Northwind.Infrastructure.Tests/EmbeddingTests.cs). O exercício funciona sem API ou servidor de inferência.
+
+1. Em `GeneratesEmbeddingWithExpectedDimensions`, acompanhe `GenerateVectorAsync` até o gerador simulado. Cada texto recebe um vetor de dois números. A quantidade de componentes (`vector.Length`) é a dimensionalidade.
+2. Em `GeneratesEmbeddingsForMultipleInputs`, veja como `GenerateAsync` devolve um embedding por entrada. Inspecione a propriedade `Vector` de cada resultado.
+3. Em `ComparesSimulatedVectorsByCosineSimilarity`, pare na asserção. O cosseno mede o alinhamento de dois vetores não nulos. Para “Where is my order?”, o resultado é 1 com a própria pergunta, aproximadamente 0,994 com a pergunta sobre rastreamento e 0 com a de devolução. Esses valores decorrem dos vetores escolhidos no teste. Não medem a qualidade de um modelo nem representam probabilidades.
+
+#### Comparação manual com o Ollama
+
+O [Ollama](https://docs.ollama.com/capabilities/embeddings) recebeu as cinco frases em lote. O `qwen3-embedding:0.6b` produziu 1.024 componentes por frase. Comparando com “Where is my order?”, obtivemos 1,0000 para a própria pergunta, 0,8876 para a tradução, 0,6279 para rastreamento, 0,5238 para horário de atendimento e 0,5103 para devolução. A tradução ficou mais próxima que a pergunta sobre rastreamento, mesmo em outro idioma.
+
+Para repetir com o SDK .NET 10, salve o exemplo em `bin/Compare06.cs` na raiz de Northwind (pasta ignorada pelo Git) e execute `dotnet run --file bin/Compare06.cs -c Release`. Ajuste o endereço do Ollama local se necessário. A referência reutiliza os pacotes da Infrastructure sem iniciar a API.
+
+```csharp
+#:property PublishAot=false
+#:project ../src/Northwind.Infrastructure/Northwind.Infrastructure.csproj
+using Microsoft.Extensions.AI;
+using OllamaSharp;
+using System.Numerics.Tensors;
+
+using IEmbeddingGenerator<string, Embedding<float>> generator =
+    new OllamaApiClient(new Uri("http://localhost:11434"), "qwen3-embedding:0.6b");
+
+string[] texts = [
+    "Where is my order?",
+    "Can I track my shipment?",
+    "How do I return a defective product?",
+    "What are your customer service opening hours?",
+    "Onde está meu pedido?"
+];
+var embeddings = await generator.GenerateAsync(texts);
+var question = embeddings[0].Vector;
+Console.WriteLine($"Dimensions: {question.Length}");
+for (int i = 0; i < texts.Length; i++)
+{
+    float score = TensorPrimitives.CosineSimilarity(question.Span, embeddings[i].Vector.Span);
+    Console.WriteLine($"{score:F4}  {texts[i]}");
+}
+```
+
+O `OllamaApiClient` implementa `IEmbeddingGenerator<string, Embedding<float>>`. Com um deployment de embeddings no [Foundry](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/embeddings), o [exemplo .NET](https://learn.microsoft.com/en-us/dotnet/ai/vector-stores/how-to/build-vector-search-app) usa `AsIEmbeddingGenerator()` sobre o cliente de embeddings.
+
+### Aula 06.2 · Vector Store e Semantic Search
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter VectorStoreTests`. Em [VectorStoreTests.cs](tests/Northwind.Infrastructure.Tests/VectorStoreTests.cs), o conector [CommunityToolkit.VectorData.InMemory](https://www.nuget.org/packages/CommunityToolkit.VectorData.InMemory/1.0.0) armazena os registros durante a execução. Só o gerador é simulado.
+
+1. Em `GeneratesEmbeddingsForRecordAndQuery`, inspecione `generator.Inputs`. A chave identifica o registro, `Content` preserva o texto e `Embedding` fornece o texto para [geração automática](https://learn.microsoft.com/en-us/dotnet/ai/vector-stores/embedding-generation). O conector gera um vetor ao gravar e outro ao enumerar a busca.
+2. Em `RanksByCosineSimilarityAndAppliesLimits`, os vetores simulados têm duas dimensões. A similaridade de cosseno ordena entrega (1), rastreamento (0,8) e devolução (0). Com `top: 2` aparecem os dois primeiros. Com `top: 3` e `ScoreThreshold = 0.85`, só entrega passa. O limite é um máximo e a busca pode retornar zero resultados.
+3. Em `StoresUpdatesAndDeletesByKey`, observe que gravar uma nova frase com o mesmo ID substitui o conteúdo e altera o resultado da busca. A exclusão remove o registro.
+
+**Experiência com Ollama real.** Salve o exemplo em `bin/Search06.cs` na raiz de Northwind e execute `dotnet run --file bin/Search06.cs -c Release` com o SDK .NET 10. Ajuste o endereço do Ollama local se necessário. As frases são fictícias. O modelo usa 1.024 dimensões.
+
+```csharp
+#:property PublishAot=false
+#:project ../src/Northwind.Infrastructure/Northwind.Infrastructure.csproj
+#:package CommunityToolkit.VectorData.InMemory
+using CommunityToolkit.VectorData.InMemory;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.VectorData;
+using OllamaSharp;
+
+using IEmbeddingGenerator<string, Embedding<float>> generator =
+    new OllamaApiClient(new Uri("http://localhost:11434"), "qwen3-embedding:0.6b");
+using var store = new InMemoryVectorStore(new() { EmbeddingGenerator = generator });
+using var policies = store.GetCollection<int, PolicyRecord>("policies");
+await policies.EnsureCollectionExistsAsync();
+await policies.UpsertAsync([
+    new PolicyRecord { Id = 1, Content = "Orders arrive within five business days." },
+    new PolicyRecord { Id = 2, Content = "Return products within 30 days." },
+    new PolicyRecord { Id = 3, Content = "Customers can cancel pending orders." },
+    new PolicyRecord { Id = 4, Content = "Customer service is open from 9 am to 5 pm." }
+]);
+
+string[] questions = ["Can I cancel my order?", "Posso devolver um produto?",
+    "When will my purchase arrive?", "Qual é o horário de atendimento?", "What is the capital of Ireland?"];
+foreach (double? threshold in new double?[] { null, 0.70, 0.55 })
+{
+    Console.WriteLine($"ScoreThreshold = {threshold?.ToString() ?? "sem filtro"}");
+    foreach (var question in questions)
+    {
+        Console.WriteLine(question);
+        await foreach (var hit in policies.SearchAsync(question, top: 2,
+            options: new() { ScoreThreshold = threshold }))
+            Console.WriteLine($"{hit.Score:F4}  {hit.Record.Content}");
+    }
+}
+
+public sealed class PolicyRecord
+{
+    [VectorStoreKey]
+    public int Id { get; set; }
+    [VectorStoreData]
+    public required string Content { get; set; }
+    [VectorStoreVector(1024, DistanceFunction = DistanceFunction.CosineSimilarity)]
+    public string Embedding => Content;
+}
+```
+
+Com `top: 2` sem filtro, a pergunta sobre a Irlanda retornou entrega (0,3124) e devolução (0,3114). O limite 0,70 descartou tudo, inclusive cancelamento (0,6902). Com 0,55, a pergunta sobre a Irlanda ficou sem resultados e as quatro perguntas de negócio mantiveram a política esperada entre os dois primeiros resultados.
+
+Para “Posso devolver um produto?”, cancelamento (0,6341) ficou à frente de devolução (0,6187). Com `top: 1` perderíamos a política correta. O limiar filtra os resultados sem alterar a ordem. O valor 0,55 vale como experimento com estas frases e este modelo.
+
+### Aula 06.3 · Document Ingestion
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter PolicyIngestionTests`. Em [PolicyReader.cs](src/Northwind.Infrastructure/AI/Knowledge/PolicyReader.cs), acompanhe `ReadAsync` com um dos arquivos fictícios de [Knowledge/Policies](Knowledge/Policies). O exercício usa [Microsoft.Extensions.DataIngestion](https://learn.microsoft.com/en-us/dotnet/ai/conceptual/medi-library) em preview.
+
+1. O `MarkdownReader` lê o arquivo. O nome identifica o documento dentro da pasta, por isso cada nome deve ser único.
+2. O `HeaderChunker` mantém o título e a seção no trecho. O limite é de 128 tokens medidos por `o200k_base`, uma referência de tamanho independente do tokenizador do Qwen. Como as seções são curtas e independentes, usamos zero tokens de sobreposição. Uma sobreposição positiva repetiria parte do texto entre cortes de trechos longos.
+3. No exercício em memória, o `VectorStoreWriter<string>` grava os trechos com geração automática de embeddings. Inspecione `hit.Record` para ver a origem (`documentid`), os títulos (`context`) e o texto (`content`). Entrega, cancelamento e atendimento produziram dois registros cada. Devoluções produziu três.
+4. Com `IncrementalIngestion`, reprocessar o mesmo nome substitui os trechos daquele arquivo, inclusive quando uma seção desaparece. Um arquivo vazio é rejeitado. Remover ou renomear um arquivo no disco exige recriar a coleção ou excluir a origem antiga. O exercício começa com uma coleção em memória vazia a cada execução.
+
+#### Experiência manual com Ollama
+
+Na raiz de Northwind, salve o código em `bin/Ingest06.cs` e execute `dotnet run --file bin/Ingest06.cs -c Release` com o SDK .NET 10. Ajuste o endereço do Ollama local se necessário. A busca pede até dez resultados para permitir a inspeção dos nove registros.
+
+```csharp
+#:property PublishAot=false
+#:project ../src/Northwind.Infrastructure/Northwind.Infrastructure.csproj
+#:package CommunityToolkit.VectorData.InMemory
+using CommunityToolkit.VectorData.InMemory;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DataIngestion;
+using Microsoft.Extensions.VectorData;
+using Microsoft.ML.Tokenizers;
+using OllamaSharp;
+
+using IEmbeddingGenerator<string, Embedding<float>> generator =
+    new OllamaApiClient(new Uri("http://localhost:11434"), "qwen3-embedding:0.6b");
+using var store = new InMemoryVectorStore(new() { EmbeddingGenerator = generator });
+var reader = new MarkdownReader();
+var chunker = new HeaderChunker(new(TiktokenTokenizer.CreateForEncoding("o200k_base"))
+{
+    MaxTokensPerChunk = 128,
+    OverlapTokens = 0
+});
+using var writer = new VectorStoreWriter<string>(store, 1024, new()
+{
+    CollectionName = "policies",
+    DistanceFunction = DistanceFunction.CosineSimilarity,
+    IncrementalIngestion = true
+});
+var folder = new DirectoryInfo("Knowledge/Policies");
+foreach (var file in folder.EnumerateFiles("*.md"))
+{
+    var document = await reader.ReadAsync(file, file.Name, "text/markdown", CancellationToken.None);
+    await writer.WriteAsync(chunker.ProcessAsync(document));
+}
+
+var hits = writer.VectorStoreCollection.SearchAsync("Quanto tempo demora meu reembolso?", top: 10);
+await foreach (var hit in hits)
+{
+    Console.WriteLine($"{hit.Score:F4} | {hit.Record["documentid"]} | {hit.Record["context"]}");
+    Console.WriteLine(hit.Record["content"]);
+}
+```
+
+Para “Quanto tempo demora meu reembolso?”, o primeiro resultado foi `returns.md` → `Refund processing` (0,5126), seguido de `Return period` (0,4242). O limiar 0,55 do exercício anterior teria excluído a seção correta. Ao mudar os documentos ou a divisão dos trechos, reavalie o limiar com perguntas representativas.
+
+### Aula 06.3.1 · Persistência vetorial no SQL Server
+
+O serviço padrão `sql` do [Compose](docker-compose.yml) usa [SQL Server 2025 Developer](https://learn.microsoft.com/en-us/sql/sql-server/ai/vectors). No SSMS, conecte-se a `127.0.0.1,1435` e selecione `Northwind`. Aplique as migrations antes de consultar `dbo.Orders`. O schema `knowledge` está reservado aos documentos e vetores.
+
+A migration `AddDocumentChunks` cria `knowledge.DocumentChunks` no SQL Server. [PolicyIngestion](src/Northwind.Infrastructure/AI/Knowledge/PolicyIngestion.cs) usa o `PolicyReader` da 06.3. O método `IndexAsync` gera e valida os vetores antes de substituir os registros de cada arquivo em uma transação. A chave combina nome do arquivo e posição. O [EF Core 10](https://learn.microsoft.com/en-us/ef/core/providers/sql-server/vector-search) traduz a ordenação por distância de cosseno em `VECTOR_DISTANCE`. Para comparar com a similaridade da 06.3, a projeção calcula `1 - distância`.
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter PolicyIngestionTests` para verificar a preparação dos registros e a tradução SQL sem servidor. No teste manual com SQL Server real e gerador simulado, a reindexação preservou nove trechos. Os registros de teste foram removidos.
+
+#### Como indexar as políticas com Ollama
+
+O comando [tools/SqlPolicies.cs](tools/SqlPolicies.cs) acompanha o projeto. Use o SDK .NET 10 na raiz de Northwind. Para conferir quais arquivos serão enviados ao Ollama, execute primeiro:
+
+```powershell
+dotnet run --file tools/SqlPolicies.cs -- --list
+```
+
+Para indexar e pesquisar, prepare o [SQL Server 2025](#sql-server-2025-for-a-fresh-environment) e aplique as migrations até `AddDocumentChunks` no banco de laboratório. Mantenha `ConnectionStrings__Northwind` definida no mesmo terminal. A ferramenta não lê o `.env` do Compose nem os User Secrets da API. Ela não inicia a API nem aplica migrations.
+
+O Ollama usa `http://localhost:11434` por padrão. Verifique com `ollama list` se o servidor tem `qwen3-embedding:0.6b`. Para instalar o modelo em uma máquina nova, execute `ollama pull qwen3-embedding:0.6b` nela. Para usar outro servidor, defina `AI__Ollama__Endpoint` com a URL do Ollama antes de executar os comandos.
+
+```powershell
+dotnet run --file tools/SqlPolicies.cs -- --index
+dotnet run --file tools/SqlPolicies.cs -- --search "Quanto tempo demora meu reembolso?"
+```
+
+Para cadastrar uma política, adicione um arquivo Markdown com seções em [Knowledge/Policies](Knowledge/Policies) e repita `--index`. O comando reprocessa todos os arquivos `.md` diretamente nessa pasta. Cada arquivo substitui os trechos de mesmo nome em uma transação. Se uma etapa falhar, as gravações anteriores continuam válidas. Arquivos removidos ou renomeados não são excluídos automaticamente do banco. A busca gera apenas o vetor da pergunta e mostra até três resultados.
+
+Com o `qwen3-embedding:0.6b`, a consulta sobre reembolso retornou Refund processing (0,5126), Return period (0,4242) e Support requests (0,4010). A ordem e as pontuações a quatro casas decimais coincidiram com a busca em memória e se repetiram em outro processo sem reindexar os documentos.
+
+Para inspecionar os registros no SSMS, converta o vetor em texto.
+
+```sql
+USE [Northwind];
+GO
+SELECT DocumentId, Position, Context, Content, CAST(Embedding AS varchar(max)) AS Embedding
+FROM knowledge.DocumentChunks
+ORDER BY DocumentId, Position;
+```
+
+Use `docker compose stop sql` para parar o serviço sem remover o volume.
+
+### Aula 06.4 · RAG integrado ao Agent Framework
+
+O [exemplo .NET de RAG](https://learn.microsoft.com/en-us/agent-framework/agents/rag) mostra como registrar um `AIContextProvider`. O [SupportAgentFactory](src/Northwind.Infrastructure/AI/Agents/SupportAgentFactory.cs) usa `TextSearchProvider` com `BeforeAIInvoke`. A busca ocorre antes da resposta, inclusive para perguntas operacionais. Uma chamada de ferramenta dentro da execução não exige uma nova busca.
+
+Em [PolicyContext](src/Northwind.Infrastructure/AI/Knowledge/PolicyContext.cs), acompanhe a conversão de `PolicyMatch` em `TextSearchResult`. Para ambos os provedores de chat, a pergunta passa pelo Ollama configurado com `qwen3-embedding:0.6b`. O SQL Server retorna até três trechos de `knowledge.DocumentChunks`. A consulta só lê o índice existente. Em caso de indisponibilidade de rede ou SQL, o agente pode continuar com as ferramentas de pedidos.
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~GroundsOrderQuestion`. No [teste](tests/Northwind.Infrastructure.Tests/AgentTests.cs), inspecione `messages` no cliente simulado para “Can I cancel order 10248?”. Compare o trecho de `cancellation.md` com o resultado de `GetOrderStatus`. O documento explica a regra e a ferramenta consulta o estado do pedido. Cancelar continua exigindo aprovação.
+
+As instruções pedem arquivo e seção na resposta textual ou em `Message` no modo estruturado. O modelo deve reconhecer quando faltam evidências. As citações são geradas pelo modelo e não têm validação automática. O teste verifica o contexto e o fluxo de ferramentas. A correção da resposta real depende do modelo.
+
+#### Validação com Ollama e SQL Server
+
+Mantivemos três trechos sem corte fixo. A pergunta “Qual é a política de devolução?” recuperou Return period com 0,4506. Já “Does Northwind accept Bitcoin?” encontrou Refund processing com 0,4632, embora o trecho não responda à pergunta. O modelo reconheceu que não podia confirmar a aceitação de Bitcoin.
+
+Após o ajuste das [instruções](src/Northwind.Infrastructure/AI/Instructions/CustomerSupportInstructions.cs), repetimos cinco consultas em sessões independentes com o `qwen3.5:2b`. Cada uma usou `GetOrderStatus` uma vez e duas chamadas de chat. O agente informou que o 10249 já estava cancelado sem atribuir autoria e respondeu ao status do 10248 sem inferir localização. Nenhuma execução chamou `CancelOrder`.
+
+Nas perguntas de cancelamento, o agente distinguiu o pedido enviado 10248 do pendente 10251, mas omitiu as referências nos dois casos e a necessidade de confirmação no segundo. Para o 999999, identificou a ausência do pedido e acrescentou uma política desnecessária com a palavra literal `section` na citação. Estes resultados descrevem uma rodada e dependem do estado dos pedidos.
+
+#### Histórico do chat e memória da pesquisa
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter PolicySearchMemoryIsSeparateFromChatHistory`. Em [SessionTests.cs](tests/Northwind.Infrastructure.Tests/SessionTests.cs), compare `queries[1]` (sessão independente) e `queries[2]` (continuação). Inspecione também `messages` no cliente simulado. Na continuação, o chat recebe a pergunta e a resposta anteriores mesmo quando a busca usa apenas a pergunta atual.
+
+No [TextSearchProvider](https://github.com/microsoft/agent-framework/blob/main/dotnet/src/Microsoft.Agents.AI/TextSearchProvider.cs) da versão 1.19.0, `RecentMessageMemoryLimit` vale 0 por padrão. Com limite 1 e papéis padrão, a pergunta anterior entra na pesquisa. Ao incluir explicitamente `User` e `Assistant` em `RecentMessageRolesIncluded`, o limite 1 inclui a última resposta e o limite 2 inclui ambas as mensagens. A pergunta atual entra em todos os casos.
+
+Com Ollama real e limite 0, “And what if it has already shipped?” recebeu a regra correta de cancelamento tanto isoladamente quanto após “What is your cancellation policy?”. A resposta isolada omitiu a referência. Na continuação, o modelo citou `delivery.md` · Missing shipments para devoluções, embora essa seção trate de encomendas não recebidas. A seção relevante é `cancellation.md` · Shipped orders.
+
+#### Pesquisa contextual com Ollama e SQL Server
+
+Comparamos “How long do I have?” em duas sessões com o provider nativo e `InMemoryChatHistoryProvider`, sem ferramentas de pedidos. A primeira resposta simulada foi “What would you like to know?”. Após timeouts na geração padrão, repetimos os quatro casos com o Qwen real no segundo turno, solicitando `think=false`, temperatura 0 e até 240 tokens. Essas opções ficaram restritas ao experimento.
+
+| Mensagem anterior | Limite | 1º trecho | 2º trecho | 3º trecho |
+|---|---:|---|---|---|
+| Qualquer uma das duas | 0 | Support requests (0,4512) | Missing shipments (0,4160) | Pending orders (0,4087) |
+| What is your return policy? | 1 | Return period (0,5803) | Damaged products (0,5285) | Refund processing (0,4774) |
+| I received a damaged product. | 1 | Damaged products (0,6160) | Return period (0,4437) | Missing shipments (0,4297) |
+
+O modelo acertou 30 dias corridos e 48 horas nos dois limites. Ao inspecionar as mensagens do segundo turno, confirmamos que o primeiro bloco de contexto continuava no histórico com o prazo relevante. Com limite 0, a nova busca perdeu os dois prazos e a resposta sobre danos citou incorretamente `customer-service.md`. Com limite 1, as duas respostas citaram as seções corretas de `returns.md`.
+
+O [PolicyContext](src/Northwind.Infrastructure/AI/Knowledge/PolicyContext.cs) agora usa `RecentMessageMemoryLimit = 1` para incluir a última mensagem do usuário na pesquisa. Ao retomar uma aprovação, o agente usa a mesma sessão sem o provider de pesquisa para evitar repetir a consulta anterior.
+
+**Revisão opcional da 06.4** · Repetir os testes no Postman com o limite 1, usando uma sessão nova por cenário. Comparar a continuidade da conversa e a mudança de assunto, por exemplo de devolução para horário de atendimento.
+
 ### Configuração dos provedores
 
 Abra [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) e consulte o pedido 10248. Compare o status retornado por `GET /api/orders/10248` com as respostas de `POST /api/support/ollama/ask` e `POST /api/support/foundry/ask`. O status esperado é `Shipped`. Para acompanhar a consulta, coloque um ponto de interrupção em `OrderTools`.
@@ -237,7 +481,7 @@ dotnet run --project src/Northwind.Api
 
 Use a local development database with synthetic orders only.
 
-## Optional separate SQL Server for a fresh environment
+## SQL Server 2025 for a fresh environment
 
 Install the .NET 10 SDK and Docker Desktop with Linux containers. Use SQL Server Developer only for development and testing. Review the [SQL Server container terms and prerequisites](https://learn.microsoft.com/en-us/sql/linux/quickstart-install-connect-docker?view=sql-server-ver17) before starting. Compose accepts the EULA. Set MSSQL_SA_PASSWORD before creating the SQL container. Only SQL Server requires this variable, so dashboard commands can run without it.
 
@@ -250,13 +494,13 @@ dotnet tool install --global dotnet-ef --version 10.0.16
 
 $env:MSSQL_SA_PASSWORD = Read-Host "Strong SQL password" -MaskInput
 docker compose up -d --wait
-$env:ConnectionStrings__Northwind = "Server=127.0.0.1,14333;Database=Northwind;User ID=sa;Password=$env:MSSQL_SA_PASSWORD;TrustServerCertificate=True"
+$env:ConnectionStrings__Northwind = "Server=127.0.0.1,1435;Database=Northwind;User ID=sa;Password=$env:MSSQL_SA_PASSWORD;TrustServerCertificate=True"
 $ef = @('--project','src/Northwind.Infrastructure','--startup-project','src/Northwind.Api')
 # Optional manual update before starting the API in Development
 # dotnet ef database update @ef
 ```
 
-Use PowerShell 7.1+ for MaskInput. Choose a long mixed-case password with digits and punctuation, avoiding connection string delimiters such as semicolons and quotes. Keep it for the persistent volume. Changing an environment variable won't reset an existing SQL login. Alternatively copy .env.example to .env and fill in the Compose settings. Compose reads .env, ASP.NET Core does not. Set the API connection separately, matching SQL_PORT if changed. For Development persistence use `dotnet user-secrets set "ConnectionStrings:Northwind" "$env:ConnectionStrings__Northwind" --project src/Northwind.Api`. User Secrets are local and unencrypted. Never commit credentials.
+Use PowerShell 7.1+ for MaskInput. Choose a long mixed-case password with digits and punctuation, avoiding connection string delimiters such as semicolons and quotes. Keep it for the persistent volume. Changing an environment variable won't reset an existing SQL login. Alternatively copy .env.example to .env and fill in the Compose settings. Compose reads .env, ASP.NET Core does not. Set the API connection separately. For Development persistence use `dotnet user-secrets set "ConnectionStrings:Northwind" "$env:ConnectionStrings__Northwind" --project src/Northwind.Api`. User Secrets are local and unencrypted. Never commit credentials.
 
 The initial migration inserts all five rows. Applying it again skips recorded migrations. To evolve the schema, use `dotnet ef migrations add DescribeChange --output-dir Data/Migrations @ef`, review the generated files, then `dotnet ef database update @ef`. Use `dotnet ef migrations remove @ef` only for the latest unapplied migration. For a disposable local database, roll back to the preceding migration with `dotnet ef database update PreviousName @ef` first if necessary. Rollbacks can lose data. See [EF migration management](https://learn.microsoft.com/en-us/ef/core/managing-schemas/migrations/managing).
 
