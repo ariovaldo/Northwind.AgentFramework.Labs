@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.Options;
 using Northwind.Application.AI.Agents;
+using Northwind.Application.AI.Workflows;
 using Northwind.Application.Orders;
 using Northwind.Infrastructure.AI.Agents;
 using Northwind.Infrastructure.AI.Agents.Foundry;
@@ -16,6 +17,7 @@ using Northwind.Infrastructure.AI.Configuration;
 using Northwind.Infrastructure.AI.Knowledge;
 using Northwind.Infrastructure.AI.Middleware;
 using Northwind.Infrastructure.AI.Tools;
+using Northwind.Infrastructure.AI.Workflows;
 using Northwind.Infrastructure.Data;
 using Northwind.Infrastructure.Orders;
 using OllamaSharp;
@@ -99,6 +101,7 @@ public static class DependencyInjection
             sp.GetRequiredService<ChatClientMiddleware>(),
             sp.GetRequiredService<TextSearchProvider>()));
         services.AddScoped<ICustomerSupportAgent, OllamaCustomerSupportAgent>();
+        services.AddScoped<ICancellationInquiry, CancellationSupportWorkflow>();
         services.AddKeyedSingleton<HttpClient>("Mcp", (_, _) =>
             new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             {
@@ -137,6 +140,14 @@ public static class DependencyInjection
             sp.GetRequiredService<ChatClientMiddleware>(),
             sp.GetRequiredService<TextSearchProvider>()));
         services.AddKeyedScoped<ICustomerSupportAgent, FoundryCustomerSupportAgent>("Foundry");
+        services.AddKeyedScoped<ICancellationInquiry>("MultiAgentFoundry", (sp, _) => new MultiAgentCancellationWorkflow(
+            sp.GetRequiredService<OrderService>(),
+            sp.GetRequiredService<PolicyIngestion>(),
+            sp.GetRequiredKeyedService<SupportAgentFactory>("Foundry")));
+        services.AddKeyedScoped<ICancellationInquiry>("Foundry", (sp, _) => new CancellationSupportWorkflow(
+            sp.GetRequiredService<OrderService>(),
+            sp.GetRequiredService<PolicyIngestion>(),
+            sp.GetRequiredKeyedService<SupportAgentFactory>("Foundry")));
         services.AddKeyedScoped<ISupportInquiry>("McpFoundry", (sp, _) => new McpOrderInquiry(
             sp.GetRequiredKeyedService<HttpClient>("Mcp"),
             sp.GetRequiredKeyedService<SupportAgentFactory>("Foundry"),

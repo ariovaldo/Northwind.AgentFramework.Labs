@@ -53,6 +53,32 @@ public class AgentTests
         }
     }
 
+    [Fact]
+    public async Task CancellationSupportUsesSuppliedContextWithoutToolsOrPolicySearch()
+    {
+        const string context = "Order 10249 is pending. Cancellation requires confirmation.";
+        const string answer = "Please confirm before cancelling order 10249.";
+        var searches = 0;
+        var provider = PolicyContext.Create((_, _, _) =>
+        {
+            searches++;
+            return Task.FromResult<IReadOnlyList<PolicyMatch>>([]);
+        }, NullLogger.Instance);
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            Assert.Empty(options?.Tools ?? []);
+            Assert.Contains(messages, m => m.Role == ChatRole.User && m.Text == context);
+            return new(ChatRole.Assistant, answer);
+        });
+        var tools = new OrderTools(new OrderService(new Repository()));
+        var agent = CreateFactory(client, tools, Conversation(), provider).CreateCancellationSupportAgent();
+
+        var response = await agent.RunAsync(context);
+
+        Assert.Equal(answer, response.Text);
+        Assert.Equal(0, searches);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

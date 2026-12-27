@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Northwind.Api.Contracts.Support;
 using Northwind.Api.Controllers;
@@ -91,6 +92,59 @@ public class ApiTests : WebApplicationFactory<Program>
             services.AddKeyedSingleton<ICustomerSupportAgent>("Foundry", foundry);
             services.AddScoped<IOrderRepository, Repository>();
         });
+    }
+
+    private sealed class OfflineEmbeddings : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            => throw new HttpRequestException("Offline");
+    }
+
+    [Theory]
+    [InlineData("ollama", 1, HttpStatusCode.OK)]
+    [InlineData("foundry", 1, HttpStatusCode.OK)]
+    [InlineData("ollama", 0, HttpStatusCode.BadRequest)]
+    [InlineData("foundry", -1, HttpStatusCode.BadRequest)]
+    [InlineData("ollama", 2, HttpStatusCode.ServiceUnavailable)]
+    [InlineData("foundry", 3, HttpStatusCode.GatewayTimeout)]
+    [InlineData("foundry", 1, HttpStatusCode.OK, "multi-agent/cancellation")]
+    [InlineData("foundry", 2, HttpStatusCode.ServiceUnavailable, "multi-agent/cancellation")]
+    public async Task RunsCancellationInquiry(string provider, int orderId, HttpStatusCode expected,
+        string path = "cancellation")
+    {
+        ScriptedClient Model(string name) => new((_, messages) =>
+        {
+            if (orderId == 2)
+                throw new HttpRequestException("private");
+            if (orderId == 3)
+                throw new TimeoutException();
+
+            var prompt = Assert.Single(messages, m => m.Role == ChatRole.User).Text;
+            Assert.Contains("Pending", prompt);
+            if (prompt.StartsWith("Order 1."))
+                return new(ChatRole.Assistant, "Pending order");
+            if (path == "multi-agent/cancellation")
+                Assert.Contains("Order notes: Pending order", prompt);
+            Assert.Contains("Policy search unavailable.", prompt);
+            return new(ChatRole.Assistant, $"{name} requires confirmation");
+        });
+
+        using var host = WithWebHostBuilder(builder => builder
+            .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(_ => new HttpClient(new OfflineEmbeddings()) { BaseAddress = new("http://test") });
+                services.AddScoped<IChatClient>(_ => Model("ollama"));
+                services.AddKeyedSingleton<IChatClient>("Foundry", (_, _) => Model("foundry"));
+            }));
+        using var client = host.CreateClient();
+        var response = await client.PostAsJsonAsync($"/api/support/{provider}/workflows/{path}", new { orderId });
+        Assert.Equal(expected, response.StatusCode);
+        if (expected == HttpStatusCode.OK)
+        {
+            var reply = await response.Content.ReadFromJsonAsync<CancellationInquiryResponse>();
+            Assert.Equal(new CancellationInquiryResponse(orderId, $"{provider} requires confirmation"), reply);
+        }
     }
 
     [Theory]

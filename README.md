@@ -4,7 +4,7 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Aula 07.5.3 concluída · Falhas HTTP e resultados de negócio.** Próximo exercício · 07.5.4 · Testes complementares.
+**Módulo 08 · Workflows concluído.** Próximo exercício · 09 · Colaboração entre agentes.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
@@ -14,8 +14,8 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 | `04-middleware-observability` | Em andamento | 04.1 concluída. 04.2 implementada com validação local e cliente simulado. |
 | `05-human-in-the-loop` | Implementada | 05.1 a 05.3 validadas localmente. Próximo exercício · Revisar o fluxo HTTP com um provedor real. |
 | `06-embeddings-rag` | Concluída | 06.4 · RAG integrado ao SupportAgent. A 06.3.2 · Knowledge Management API permanece adiada. |
-| `07-advanced-tools-mcp` | Em andamento | 07.5.3 validada com falhas simuladas e API desligada no Inspector. Próxima etapa · 07.5.4 · Testes complementares. |
-| `08-workflows` | Planejada | Workflows. |
+| `07-advanced-tools-mcp` | Concluída | 07.5.3 validada com falhas simuladas e API desligada no Inspector. 07.5.4 fica como melhoria futura. |
+| `08-workflows` | Concluída | 08.1 a 08.8 · Consultas, mensagens tipadas, sequência, condições, concorrência, orquestração de agentes e checkpoints. |
 | `09-multi-agent-systems` | Planejada | Colaboração entre agentes. |
 | `10-provider-independence` | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
 
@@ -619,7 +619,185 @@ Para reproduzir uma falha de conexão, mantenha apenas o servidor MCP em execuç
 
 **Validação manual no Inspector.** Com a API da porta 5080 desligada e o MCP ativo na 5090, a descoberta continuou disponível. Ao executar a ferramenta, o Inspector exibiu `An error occurred invoking 'GetOrderStatus': The order service is unavailable.` A resposta MCP continha `isError: true`. Para comparar com o caso de pedido inexistente, reinicie a API com `Database__ApplyMigrations=false` e consulte um ID ausente. O resultado esperado é `Order not found` sem erro da ferramenta.
 
-**Próximo exercício · 07.5.4.** Complementar a cobertura do cliente HTTP com cenários de cancelamento e respostas incompletas.
+**Melhoria futura · 07.5.4.** Complementar a cobertura do cliente HTTP com cenários de cancelamento e respostas incompletas.
+
+### Aula 08.1 · Fundamentos de Workflows
+
+Um workflow descreve um processo. Cada execução recebe uma entrada concreta. No [exemplo em C# da Microsoft](https://learn.microsoft.com/en-us/agent-framework/concepts/workflows/builder-and-execution), o grafo conecta várias etapas. Para observar quando a consulta acontece, usamos uma única etapa, sem modelo de IA ou servidor HTTP.
+
+1. Em [OrderStatusWorkflow.cs](src/Northwind.Infrastructure/AI/Workflows/OrderStatusWorkflow.cs), `BindAsExecutor` adapta a função de consulta. O mesmo passo inicia o fluxo e fornece sua saída por meio de `WithOutputFrom`. O método `Build()` monta o grafo.
+2. Em [OrderStatusWorkflowTests.cs](tests/Northwind.Infrastructure.Tests/OrderStatusWorkflowTests.cs), pare antes de `RunAsync`. Confira que `repository.Reads` vale zero. Avance sobre a chamada e confira que vale um.
+3. Examine `output.Data` no evento `WorkflowOutputEvent`. O repositório de teste retorna dados de exemplo para 10248 (`Shipped`) e 10249 (`Pending`). Para 99999, o fluxo produz `Order not found`.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~OrderStatusWorkflowTests
+```
+
+Para consultar apenas o status na aplicação, a chamada direta ao `OrderService` continua mais simples. O grafo passa a ser útil quando precisamos coordenar etapas e controlar como os dados circulam entre elas.
+
+### Aula 08.2 · Executors e Edges
+
+Em [OrderDetailsWorkflow.cs](src/Northwind.Infrastructure/AI/Workflows/OrderDetailsWorkflow.cs), cada Executor tem uma responsabilidade. O primeiro consulta o pedido e o segundo formata a resposta. A [Edge do exemplo em C#](https://learn.microsoft.com/en-us/agent-framework/concepts/workflows/builder-and-execution) conecta a saída de uma etapa à entrada da próxima.
+
+```text
+int → GetOrder → OrderLookup → FormatOrder → string
+```
+
+`AddEdge(lookup, format)` encaminha a mensagem entre as etapas. `WithOutputFrom(format)` publica apenas a resposta formatada. A mensagem `OrderLookup` preserva o ID consultado mesmo quando o serviço devolve um `OrderDetailsDto` nulo.
+
+Execute os [testes da aula](tests/Northwind.Infrastructure.Tests/OrderDetailsWorkflowTests.cs) com pontos de interrupção no retorno de `GetOrderAsync` e na entrada de `FormatOrder`. Compare `details` com `result.Details` para 10248 e 99999. Confira que os dois casos fazem uma leitura e produzem uma única saída.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~OrderDetailsWorkflowTests
+```
+
+### Aula 08.3 · Sequential Workflows
+
+“Meu pedido já foi entregue?” O [fluxo de atendimento](src/Northwind.Infrastructure/AI/Workflows/DeliverySupportWorkflow.cs) segue a [política de entrega](Knowledge/Policies/delivery.md). O envio não confirma a entrega e a data solicitada não é uma garantia.
+
+```text
+int → GetOrder → OrderLookup → PrepareDelivery → DeliveryFacts → Reply → string
+```
+
+O fluxo da 08.2 já era sequencial. Aqui, duas chamadas a `AddEdge` definem três etapas dependentes, como no [exemplo em C# da Microsoft](https://learn.microsoft.com/en-us/agent-framework/concepts/workflows/builder-and-execution). A [consulta compartilhada com a 08.2](src/Northwind.Infrastructure/AI/Workflows/OrderLookup.cs) repassa o token de cancelamento ao serviço. A preparação seleciona o ID e as datas. A última etapa redige a resposta.
+
+Com chamadas diretas, o código chamador aguardaria a consulta e passaria o resultado para `Reply(PrepareDelivery(result))`. Essa opção é mais simples para uma sequência curta e fixa. No grafo, podemos acompanhar cada etapa pelos eventos de execução.
+
+Execute os [testes](tests/Northwind.Infrastructure.Tests/DeliverySupportWorkflowTests.cs) e inspecione `run.OutgoingEvents` após `RunAsync`.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~DeliverySupportWorkflowTests
+```
+
+| Cenário | Eventos e resultado |
+|---|---|
+| 10248 ou 10249 | Três eventos `ExecutorInvokedEvent` na ordem do grafo e um `WorkflowOutputEvent` com a resposta. |
+| 99999 | As três etapas executam. A resposta informa que o pedido não existe. |
+| Falha simulada no repositório | Apenas `GetOrder` inicia. O fluxo registra `ExecutorFailedEvent` e termina sem resposta. |
+
+### Aula 08.4 · Conditional Workflows
+
+“Posso cancelar meu pedido?” O [CancellationInquiryWorkflow](src/Northwind.Infrastructure/AI/Workflows/CancellationInquiryWorkflow.cs) consulta o pedido e orienta o cliente conforme a [política de cancelamento](Knowledge/Policies/cancellation.md). O fluxo não registra uma aprovação nem cancela pedidos.
+
+Na 08.3, a resposta variava dentro de um único Executor. Aqui, cada [`AddEdge<OrderLookup>`](https://learn.microsoft.com/dotnet/api/microsoft.agents.ai.workflows.workflowbuilder.addedge) recebe um predicado que decide se a mensagem segue para aquele destino. Os quatro predicados cobrem os estados atuais sem sobreposição. `WithOutputFrom` permite que qualquer um dos quatro destinos publique a resposta.
+
+| Pedido de teste | Resultado da consulta | Executor após `GetOrder` |
+|---|---|---|
+| 10249 | Pending | `ExplainConfirmation` |
+| 10248 | Shipped | `ExplainShipment` |
+| 10251 | Cancelled apenas no banco de teste | `ReportCancellation` |
+| 99999 | `Details` nulo | `ReportMissingOrder` |
+
+Execute os [testes](tests/Northwind.Infrastructure.Tests/CancellationInquiryWorkflowTests.cs) com um ponto de interrupção após `RunAsync`. Inspecione `steps` e `output.Data`. Cada caso deve mostrar a consulta, exatamente um destino e uma resposta. O teste prepara o pedido 10251 em SQLite em memória e compara os detalhes do pedido consultado antes e depois do fluxo.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~CancellationInquiryWorkflowTests
+```
+
+### Aula 08.5 · Concurrent Workflows
+
+“Posso cancelar o pedido 10249?” O [CancellationContextWorkflow](src/Northwind.Infrastructure/AI/Workflows/CancellationContextWorkflow.cs) reúne o pedido e os trechos de políticas para uma resposta posterior. A pergunta de busca é fixa e independe do status. O fluxo não altera o pedido.
+
+```text
+        ┌─ GetOrder ──────── OrderLookup ──┐
+Start ──┤                                  ├── Combine → CancellationContext
+        └─ SearchPolicies ── PolicyLookup ─┘
+```
+
+`AddFanOutEdge` distribui o ID. `InProcessExecution.Concurrent.RunAsync` permite que as consultas se sobreponham. A [barreira de fan-in](https://learn.microsoft.com/dotnet/api/microsoft.agents.ai.workflows.workflowbuilder.addfaninbarrieredge) aguarda uma mensagem de cada origem e as entrega separadamente. Cada execução cria seu próprio `Combine`, que publica uma única saída ao receber ambas, em qualquer ordem.
+
+Para duas chamadas isoladas, iniciar as duas tarefas e aguardar `Task.WhenAll` é mais simples. No grafo, as dependências e os eventos de cada etapa ficam explícitos. Evite operações simultâneas sobre o mesmo `DbContext`. O método [PolicyIngestion.SearchAsync](src/Northwind.Infrastructure/AI/Knowledge/PolicyIngestion.cs) aceito por `Build` abre seu próprio contexto. Os testes simulam a busca sem SQL Server ou embeddings reais.
+
+Nos [testes](tests/Northwind.Infrastructure.Tests/CancellationContextWorkflowTests.cs), execute `BothLookupsStartBeforeEitherCanFinish`. Cada consulta aguarda o início da outra. Inspecione `message` em `Combine.HandleAsync` e compare as duas chamadas. O limite de dez segundos protege o teste contra bloqueios.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~CancellationContextWorkflowTests
+```
+
+Uma lista vazia indica busca sem resultados. `Policies == null` sinaliza indisponibilidade da busca. Uma falha na consulta do pedido impede a saída consolidada. As duas consultas recebem o token de cancelamento do fluxo.
+
+### Aula 08.6 · Agents in Workflows
+
+`SupportAgentFactory.CreateCancellationSupportAgent()` cria um agente sem ferramentas e sem pesquisa automática de políticas. O Workflow já consulta o pedido e as políticas. No teste `CancellationSupportUsesSuppliedContextWithoutToolsOrPolicySearch`, inspecione `messages` e `options.Tools` no `ScriptedClient`.
+
+O [CancellationSupportWorkflow](src/Northwind.Infrastructure/AI/Workflows/CancellationSupportWorkflow.cs) reutiliza as consultas concorrentes da Aula 08.5. Em `Build(orders, search, agent)`, `Combine` usa `SendMessageAsync` para encaminhar o contexto ao Executor `SupportAgent`. Ele cria uma sessão por execução e publica o texto da resposta.
+
+Nos [testes da Aula 08.6](tests/Northwind.Infrastructure.Tests/CancellationSupportWorkflowTests.cs), depure `SupportAgentReceivesOnlyTheCurrentOrderAndPolicyResults`. Em `BuildPrompt`, compare os trechos encontrados, a lista vazia e a pesquisa indisponível. Em `ReplyAsync`, observe a sessão criada para cada pedido.
+
+Para testar manualmente, inicie a API com `dotnet run --project src/Northwind.Api` no diretório Northwind. Execute os dois blocos da Aula 08.6 em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http). Ambos recebem `{"orderId":10249}` e retornam `orderId` e `answer`. A consulta não cancela o pedido. Compare o pedido pendente 10249 com o enviado 10248.
+
+| POST | Modelo que redige a resposta |
+|---|---|
+| `/api/support/ollama/workflows/cancellation` | Ollama |
+| `/api/support/foundry/workflows/cancellation` | Foundry (a API envia à Azure o número e a situação do pedido, a regra aplicável e os trechos recuperados) |
+
+As duas rotas consultam o SQL Server e usam o Ollama para gerar o embedding da pesquisa. Veja [Como indexar as políticas com Ollama](#como-indexar-as-políticas-com-ollama). Se a pesquisa estiver indisponível, o agente recebe essa indicação. Para depurar, pare em `CancellationSupportWorkflow.AskAsync` e em `ReplyAsync`.
+
+O [NativeCancellationSupportWorkflow](src/Northwind.Infrastructure/AI/Workflows/NativeCancellationSupportWorkflow.cs) usa o mesmo contexto e o mesmo prompt. Como no [exemplo .NET da Microsoft](https://learn.microsoft.com/en-us/agent-framework/workflows/agents-in-workflows), o agente acumula mensagens até receber o sinal de turno.
+
+```mermaid
+flowchart LR
+    Combine -->|CancellationContext| PrepareTurn
+    PrepareTurn -->|1. ChatMessage| A[Agente nativo]
+    PrepareTurn -->|2. TurnToken| A
+    A --> AgentResponseEvent
+```
+
+| Abordagem | Quem inicia o turno | Como o teste lê a resposta |
+|---|---|---|
+| Executor usado pela API | `ReplyAsync` cria a sessão e chama `RunAsync` | `WorkflowOutputEvent.Data` contém o texto |
+| Agente registrado com `BindAsExecutor` | O framework gerencia a sessão e processa o `TurnToken` | `AgentResponseEvent.Response.Text` contém a resposta agregada |
+
+Depure o mesmo teste com `native: true`. Pare em `PrepareTurn.HandleAsync` e depois no `ScriptedClient`. O parâmetro `emitEvents: false` desativa os eventos incrementais. A opção `EmitAgentResponseEvents = true` solicita a resposta agregada. Compare os três pedidos e confira que cada chamada recebe uma única mensagem de usuário.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~CancellationSupportWorkflowTests
+```
+
+A API foi testada manualmente com Foundry. A comparação com Ollama ficou opcional após o timeout. A variante nativa é exercitada com cliente simulado.
+
+### Aula 08.7 · Multi-Agent Orchestration
+
+O [MultiAgentCancellationWorkflow](src/Northwind.Infrastructure/AI/Workflows/MultiAgentCancellationWorkflow.cs) usa [orquestração concorrente](https://learn.microsoft.com/en-us/agent-framework/workflows/orchestrations/concurrent) com entradas diferentes para cada especialista.
+
+```mermaid
+flowchart LR
+    Start --> GetOrder --> OrderAgent
+    Start --> SearchPolicies --> PolicyAgent
+    OrderAgent -->|OrderAnalysis| Combine
+    PolicyAgent -->|PolicyAnalysis| Combine
+    Combine -->|ChatMessage + TurnToken| SupportAgent
+```
+
+O `OrderAgent` recebe os fatos do pedido. O `PolicyAgent` resume as condições por status sem conhecer o pedido. Se faltar o pedido ou não houver trechos disponíveis, o ramo correspondente envia essa informação sem chamar o modelo. O `Combine` usa o status original para determinar a regra em C# e entrega as duas análises ao agente nativo. Uma falha de inferência interrompe a resposta.
+
+Nos [testes](tests/Northwind.Infrastructure.Tests/MultiAgentCancellationWorkflowTests.cs), execute `SpecialistsOverlapAndOnlySupportReceivesBothAnalyses`. Cada especialista espera o início do outro. Inspecione as duas entradas em `Combine.HandleAsync` e confira a chamada final no `ScriptedClient`.
+
+Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), compare as rotas Foundry da 08.6 e da 08.7 com o mesmo `orderId` (por exemplo, 10251). A rota `POST /api/support/foundry/workflows/multi-agent/cancellation` envia dados do pedido, trechos e análises à Azure. A pesquisa continua usando embeddings do Ollama.
+
+### Aula 08.8 · Checkpointing
+
+Com um `CheckpointManager`, o framework registra um [checkpoint](https://learn.microsoft.com/en-us/agent-framework/workflows/checkpoints) ao final de cada rodada de execução (`superstep`). A rodada só termina quando todos os executores ativos nela terminam. No fluxo sequencial de entrega, cada rodada executa uma etapa.
+
+Em [CheckpointingWorkflowTests](tests/Northwind.Infrastructure.Tests/CheckpointingWorkflowTests.cs), execute `ResumesAfterLookupWithoutReadingOrderAgain`. A execução original termina para termos uma resposta de referência. Ao retomar do primeiro checkpoint, a mensagem de `GetOrder` já está disponível. Apenas `PrepareDelivery` e `Reply` devem rodar novamente. O contador de leituras deve continuar em 1.
+
+O gerenciador em memória perde os dados quando o processo termina. Retomar também não desfaz gravações externas. Antes de repetir uma etapa que altera um pedido, considere como evitar duplicar a operação.
+
+O [CheckpointingWorkflow](src/Northwind.Infrastructure/AI/Workflows/CheckpointingWorkflow.cs) usa duas etapas, `GetOrder → SupportAgent`. Cada chamada a `RunAsync` ou `ResumeAsync` monta uma nova instância do grafo. O construtor recebe o `CheckpointManager`, permitindo escolher entre memória e arquivos.
+
+Execute `ResumesAfterAgentTimeout`. Pare em `workflow.ResumeAsync` e inspecione `failure`, `original.Checkpoints` e `repository.Reads`. O cliente simula um timeout na primeira tentativa. O teste escolhe explicitamente o checkpoint após a consulta. O agente recebe os mesmos fatos em uma nova sessão. Ao final, confira duas tentativas e uma leitura.
+
+Em `LookupFailureLeavesNoOrderToResume`, a consulta falha antes de concluir a primeira rodada. A lista de checkpoints fica vazia. Assim que o repositório voltar a responder, inicie outra execução com `RunAsync`.
+
+#### Retomada a partir de arquivos JSON
+
+Em `ResumesFromDiskAfterReopeningStore`, pare em `using var reopened` e abra `directory.FullName` no explorador. O primeiro armazenamento já foi fechado. O teste cria outro agente e outro gerenciador com `CheckpointManager.CreateJson` sobre a mesma pasta. O par `SessionId` e `CheckpointId` identifica o ponto salvo após a consulta. Confirme que o agente recebe o pedido 10248 com status `Shipped` e que `repository.Reads` continua em 1.
+
+O teste usa dados sintéticos e apaga a pasta temporária ao terminar. Os dois identificadores permanecem em variáveis locais durante o teste.
+
+**Validação final da 08.8 em dois processos.** Em um experimento separado com dados sintéticos, o primeiro processo consultou o pedido 10248 uma vez, simulou um timeout do agente e gravou `SessionId` e `CheckpointId` junto aos arquivos JSON. Após o encerramento, outro processo abriu a pasta, reconstruiu `CheckpointInfo` e chamou `ResumeAsync` com o repositório configurado para falhar. Apenas `SupportAgent` executou. O agente recebeu o pedido 10248 com status `Shipped` e o contador de leituras ficou em zero.
+
+**Próximo exercício · 09.** Estudar colaboração entre agentes a partir da orquestração da 08.7.
 
 ### Configuração dos provedores
 

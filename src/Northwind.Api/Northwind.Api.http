@@ -5,6 +5,24 @@ GET {{host}}/api/orders/10248
 ### Unknown order
 GET {{host}}/api/orders/999999
 
+### Aula 08.6 - Ollama (inquiry only)
+POST {{host}}/api/support/ollama/workflows/cancellation
+Content-Type: application/json
+
+{"orderId":10249}
+
+### Aula 08.6 - Foundry (sends order status and policy excerpts to Azure)
+POST {{host}}/api/support/foundry/workflows/cancellation
+Content-Type: application/json
+
+{"orderId":10249}
+
+### Aula 08.7 - Foundry (sends order facts, policy excerpts and specialist notes to Azure)
+POST {{host}}/api/support/foundry/workflows/multi-agent/cancellation
+Content-Type: application/json
+
+{"orderId":10251}
+
 ### MCP + Ollama (start Northwind.McpServer on port 5090 first)
 POST {{host}}/api/support/mcp/ollama/ask
 Content-Type: application/json

@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Northwind.Api.Contracts.Support;
 using Northwind.Application.AI.Agents;
+using Northwind.Application.AI.Workflows;
 
 namespace Northwind.Api.Controllers;
 
@@ -9,6 +10,40 @@ namespace Northwind.Api.Controllers;
 [Route("api/support")]
 public sealed class SupportController : ControllerBase
 {
+    [HttpPost("ollama/workflows/cancellation")]
+    public Task<ActionResult<CancellationInquiryResponse>> CancellationOllama(
+        [FromServices] ICancellationInquiry inquiry, [FromBody] CancellationInquiryRequest request,
+        CancellationToken cancellationToken) => CancellationAsync(inquiry, request, cancellationToken);
+
+    [HttpPost("foundry/workflows/cancellation")]
+    public Task<ActionResult<CancellationInquiryResponse>> CancellationFoundry(
+        [FromKeyedServices("Foundry")] ICancellationInquiry inquiry, [FromBody] CancellationInquiryRequest request,
+        CancellationToken cancellationToken) => CancellationAsync(inquiry, request, cancellationToken);
+
+    [HttpPost("foundry/workflows/multi-agent/cancellation")]
+    public Task<ActionResult<CancellationInquiryResponse>> MultiAgentCancellationFoundry(
+        [FromKeyedServices("MultiAgentFoundry")] ICancellationInquiry inquiry, [FromBody] CancellationInquiryRequest request,
+        CancellationToken cancellationToken) => CancellationAsync(inquiry, request, cancellationToken);
+
+    private async Task<ActionResult<CancellationInquiryResponse>> CancellationAsync(
+        ICancellationInquiry inquiry, CancellationInquiryRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var answer = await inquiry.AskAsync(request.OrderId, cancellationToken);
+            return Ok(new CancellationInquiryResponse(request.OrderId, answer));
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            ex is OperationCanceledException or TimeoutException)
+        {
+            return Problem(statusCode: 504, title: "The cancellation inquiry timed out.");
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Problem(statusCode: 503, title: "The cancellation inquiry is unavailable.");
+        }
+    }
+
     [HttpPost("ollama/approvals")]
     public Task<IActionResult> DecideOllama([FromServices] ICustomerSupportAgent agent,
         [FromBody] ApprovalRequest request, CancellationToken cancellationToken)
