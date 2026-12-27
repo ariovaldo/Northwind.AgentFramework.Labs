@@ -23,6 +23,13 @@ namespace Northwind.Infrastructure;
 
 public static class DependencyInjection
 {
+    public static async Task ApplyMigrationsAsync(this IServiceProvider services)
+    {
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<NorthwindDbContext>();
+        await db.Database.MigrateAsync();
+    }
+
     public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddDbContext<NorthwindDbContext>(options =>

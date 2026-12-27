@@ -41,7 +41,8 @@ public sealed class SupportAgentFactory(
                 [
                     AIFunctionFactory.Create(orderTools.GetOrderStatusAsync),
                     AIFunctionFactory.Create(orderTools.GetRequestedDeliveryDateAsync),
-                    AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync)
+                    AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync),
+                    new ApprovalRequiredAIFunction(AIFunctionFactory.Create(orderTools.CancelOrderAsync))
                 ]
             }
         }).AsBuilder()

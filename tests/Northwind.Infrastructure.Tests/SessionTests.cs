@@ -10,9 +10,145 @@ using Northwind.Infrastructure.AI.Tools;
 
 public class SessionTests
 {
-    private sealed class Clock : ISystemClock
+    private sealed class Clock : TimeProvider, ISystemClock
     {
         public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ResumesApprovalAcrossRequests(bool stream, bool structured)
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var sessions = new SupportAgentSessions(cache);
+        int calls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            if (++calls == 1)
+                return new(ChatRole.Assistant, [new FunctionCallContent("call1", "CancelOrder",
+                    new Dictionary<string, object?> { ["orderId"] = 10248 })]);
+
+            var result = Assert.Single(messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>());
+            Assert.Equal("Order cannot be cancelled", result.Result?.ToString());
+            Assert.Equal(structured, options?.ResponseFormat is ChatResponseFormatJson);
+            return new(ChatRole.Assistant, structured
+                ? """{"message":"Shipped","orders":[],"followUpSuggestions":[]}"""
+                : "Shipped");
+        });
+        OllamaCustomerSupportAgent CreateAgent() =>
+            new(AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
+
+        var agent = CreateAgent();
+        const string message = "Cancel 10248";
+        Guid id;
+        ToolApproval approval;
+        if (stream)
+        {
+            var parts = structured ? agent.StreamStructuredAsync(message) : agent.StreamAsync(message);
+            var last = (await parts.ToListAsync()).Last();
+            id = last.SessionId;
+            approval = Assert.Single(last.Approvals!);
+        }
+        else if (structured)
+        {
+            var reply = await agent.AskStructuredAsync(message);
+            id = reply!.SessionId;
+            approval = Assert.Single(reply.Approvals!);
+        }
+        else
+        {
+            var reply = await agent.AskAsync(message);
+            id = reply!.SessionId;
+            approval = Assert.Single(reply.Approvals!);
+        }
+        Assert.Equal("CancelOrder", approval.FunctionName);
+        Assert.Equal(10248, approval.Arguments["orderId"]);
+        Assert.Equal(ApprovalError.Pending, (await Assert.ThrowsAsync<ApprovalException>(
+            () => agent.AskAsync("yes", id))).Error);
+        var decisions = new[] { new ApprovalDecision(approval.ApprovalId, true) };
+        var resumed = await CreateAgent().DecideAsync(id, decisions, default);
+        Assert.Equal(id, resumed!.SessionId);
+        Assert.Equal("Shipped", structured ? resumed.Result!.Message : resumed.Answer);
+        Assert.Equal(ApprovalError.Duplicate, (await Assert.ThrowsAsync<ApprovalException>(
+            () => agent.DecideAsync(id, decisions, default))).Error);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task ConcurrentDecisionsResumeOnlyOnce()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var sessions = new SupportAgentSessions(cache);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        using var client = new ScriptedClient((_, _) =>
+        {
+            if (++calls == 1)
+                return new(ChatRole.Assistant, [new FunctionCallContent("call1", "CancelOrder",
+                    new Dictionary<string, object?> { ["orderId"] = 10248 })]);
+            entered.SetResult();
+            release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            return new(ChatRole.Assistant, "Rejected");
+        });
+        var agent = new OllamaCustomerSupportAgent(
+            AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation()), sessions);
+        var reply = await agent.AskAsync("Cancel 10248");
+        var decision = new ApprovalDecision(Assert.Single(reply!.Approvals!).ApprovalId, false);
+        var first = Task.Run(() => agent.DecideAsync(reply.SessionId, [decision], default));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var second = agent.DecideAsync(reply.SessionId, [decision], default);
+        release.SetResult();
+        Assert.Equal("Rejected", (await first)!.Answer);
+        Assert.Equal(ApprovalError.Duplicate, (await Assert.ThrowsAsync<ApprovalException>(() => second)).Error);
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ValidatesEntireBatchBeforeResuming(bool expire)
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var clock = new Clock();
+        var sessions = new SupportAgentSessions(cache, clock: clock);
+        int calls = 0;
+        using var client = new ScriptedClient((_, messages) =>
+        {
+            if (++calls == 1)
+                return new(ChatRole.Assistant, [
+                    new FunctionCallContent("a", "CancelOrder", new Dictionary<string, object?> { ["orderId"] = 10249 }),
+                    new FunctionCallContent("b", "CancelOrder", new Dictionary<string, object?> { ["orderId"] = 10251 })]);
+            Assert.Equal(2, messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Count());
+            return new(ChatRole.Assistant, "Rejected");
+        });
+        var factory = AgentTests.CreateFactory(client, CreateTools(), AgentTests.Conversation());
+        var agent = new OllamaCustomerSupportAgent(factory, sessions);
+        var reply = await agent.AskAsync("Cancel both");
+        var id = reply!.SessionId;
+        var decisions = reply.Approvals!.Select(a => new ApprovalDecision(a.ApprovalId, false, "No")).ToArray();
+        Assert.Equal(2, decisions.Length);
+        Assert.Null(await new FoundryCustomerSupportAgent(factory, sessions).DecideAsync(id, decisions, default));
+        async Task<ApprovalError> Error(params ApprovalDecision[] batch)
+            => (await Assert.ThrowsAsync<ApprovalException>(() => agent.DecideAsync(id, batch, default))).Error;
+        Assert.Equal(ApprovalError.Unknown, await Error(new ApprovalDecision(Guid.NewGuid(), true)));
+        Assert.Equal(ApprovalError.Incomplete, await Error(decisions[0]));
+        Assert.Equal(ApprovalError.Duplicate, await Error(decisions[0], decisions[0]));
+        Assert.Equal(1, calls);
+        if (expire)
+        {
+            clock.UtcNow = clock.UtcNow.AddMinutes(5);
+            Assert.Equal(ApprovalError.Expired, await Error(decisions));
+            Assert.Equal(1, calls);
+        }
+        else
+        {
+            Assert.Equal("Rejected", (await agent.DecideAsync(id, decisions, default))!.Answer);
+        }
     }
 
     private static OrderTools CreateTools() => new(new OrderService(new AgentTests.Repository()));

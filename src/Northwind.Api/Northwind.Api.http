@@ -134,3 +134,35 @@ Content-Type: application/json
 Accept: application/x-ndjson
 
 {"sessionId":"{{foundryStructured.response.body.$.sessionId}}","message":"Which of those orders has shipped?"}
+
+### 05.3 Ollama - request cancellation of a pending order
+# @name cancelRequest
+POST {{host}}/api/support/ollama/ask
+Content-Type: application/json
+
+{"message":"Cancel order 10249."}
+
+### Reject - choose one decision per request
+POST {{host}}/api/support/ollama/approvals
+Content-Type: application/json
+
+{
+  "sessionId": "{{cancelRequest.response.body.$.sessionId}}",
+  "decisions": [{
+    "approvalId": "{{cancelRequest.response.body.$.approvals[0].approvalId}}",
+    "approved": false,
+    "reason": "I changed my mind."
+  }]
+}
+
+### Approve - writes to the configured database. Check the order ID in cancelRequest first.
+POST {{host}}/api/support/ollama/approvals
+Content-Type: application/json
+
+{
+  "sessionId": "{{cancelRequest.response.body.$.sessionId}}",
+  "decisions": [{
+    "approvalId": "{{cancelRequest.response.body.$.approvals[0].approvalId}}",
+    "approved": true
+  }]
+}

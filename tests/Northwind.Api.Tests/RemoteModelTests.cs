@@ -37,6 +37,7 @@ public class RemoteModelTests
         var handler = new OfflineHandler(failure);
         await using var app = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
+            builder.UseSetting("Database:ApplyMigrations", "false");
             builder.UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind");
             builder.UseSetting("AI:Ollama:ModelName", "test-model");
             builder.ConfigureServices(services => services.AddSingleton(_ =>

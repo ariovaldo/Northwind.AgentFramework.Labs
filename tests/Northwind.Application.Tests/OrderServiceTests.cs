@@ -1,6 +1,7 @@
 using Northwind.Application.Orders;
 using Northwind.Domain.Orders;
 
+// Tests order mapping, missing orders and cancellation token propagation.
 public class OrderServiceTests
 {
     private static readonly DateTime Day = new(2026, 1, 1);
@@ -8,6 +9,9 @@ public class OrderServiceTests
 
     private sealed class Repository : IOrderRepository
     {
+        public Task<bool> SaveCancellationAsync(Order order, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
         public Task<Order?> GetByIdAsync(int orderId, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();

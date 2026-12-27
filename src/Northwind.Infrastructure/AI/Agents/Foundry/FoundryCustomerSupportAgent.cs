@@ -25,6 +25,9 @@ internal sealed class FoundryCustomerSupportAgent(
         }
     }
 
+    public Task<SupportReply?> DecideAsync(Guid sessionId, ApprovalDecision[] decisions, CancellationToken cancellationToken)
+        => sessions.DecideAsync(_agent, sessionId, decisions, cancellationToken);
+
     public IAsyncEnumerable<SupportReply> StreamAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
         => sessions.StreamAsync(_agent, message, sessionId, cancellationToken);
 

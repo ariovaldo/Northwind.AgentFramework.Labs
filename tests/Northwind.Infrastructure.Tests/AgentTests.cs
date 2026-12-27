@@ -35,6 +35,9 @@ public class AgentTests
 
     internal sealed class Repository : IOrderRepository
     {
+        public Task<bool> SaveCancellationAsync(Order order, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
         public int Reads { get; private set; }
 
         public Task<Order?> GetByIdAsync(int orderId, CancellationToken cancellationToken = default)
@@ -57,7 +60,7 @@ public class AgentTests
         {
             if (++calls == 1)
             {
-                Assert.Equal(3, options!.Tools!.Count);
+                Assert.Equal(4, options!.Tools!.Count);
                 var tool = options.Tools.OfType<AIFunction>().Single(t => t.Name.Contains("Details"));
                 functionName = tool.Name;
                 Assert.DoesNotContain("cancellationToken", tool.JsonSchema.ToString());
@@ -175,7 +178,7 @@ public class AgentTests
         var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
         var last = stream ? (await agent.StreamStructuredAsync("Order 10248").ToListAsync()).Last() : null;
         var reply = stream ? null : await agent.AskStructuredAsync("Order 10248");
-        var answer = last?.Result ?? reply!.Answer;
+        var answer = last?.Result ?? reply!.Answer!;
         Assert.Equal(new DateOnly(2026, 1, 16), Assert.Single(answer.Orders).RequestedDeliveryDate);
         Assert.Equal(1, repository.Reads);
         Assert.Equal(2, functions.Messages.Count);

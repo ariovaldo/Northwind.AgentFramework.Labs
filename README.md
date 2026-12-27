@@ -2,7 +2,7 @@
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Aula 04.2 · Observabilidade.** Traces, métricas e logs no Aspire e no Grafana LGTM.
+**Aula 05.3 · Aprovação humana pela API.** Retomada da conversa validada localmente com clientes simulados.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
@@ -10,7 +10,7 @@
 | `02-agent-sessions` | Concluída | Manter sessões isoladas e configurar a redução do histórico. |
 | `03-streaming-structured-output` | Implementada | Streaming e respostas híbridas. Validação com modelos reais pendente. |
 | `04-middleware-observability` | Em andamento | 04.1 concluída. 04.2 implementada com validação local e cliente simulado. |
-| `05-human-in-the-loop` | Planejada | Aprovação humana. |
+| `05-human-in-the-loop` | Implementada | 05.1 a 05.3 validadas localmente. Próximo exercício · Revisar o fluxo HTTP com um provedor real. |
 | `06-embeddings-rag` | Planejada | Embeddings e RAG. |
 | `07-advanced-tools-mcp` | Planejada | Ferramentas avançadas e MCP. |
 | `08-workflows` | Planejada | Workflows. |
@@ -58,7 +58,7 @@ Para depurar, pare em `SupportController.StreamAsync` no início da enumeração
 
 ### Aula 03.2 · Structured Output
 
-No [exemplo .NET da Microsoft](https://learn.microsoft.com/agent-framework/agents/structured-outputs?pivots=programming-language-csharp), `RunAsync<T>` gera o schema a partir do tipo C# e entrega o objeto em `Result`. Em `SupportAgentSessions.RunStructuredAsync`, T é `CustomerSupportResponse`. O identificador de sessão é fornecido pela aplicação. Function Calling consulta os dados e Structured Output define o formato da resposta.
+No [exemplo .NET da Microsoft](https://learn.microsoft.com/agent-framework/agents/structured-outputs?pivots=programming-language-csharp), `RunAsync<T>` gera o schema a partir do tipo C# e entrega o objeto em `Result`. Desde a Aula 05.3, `SupportAgentSessions` fornece o schema de `CustomerSupportResponse` explicitamente e verifica as aprovações antes de ler `Result`. O identificador de sessão é fornecido pela aplicação.
 
 Execute os exemplos structured em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) ou use o Postman com POST em `/api/support/ollama/structured`, Body → raw → JSON.
 
@@ -164,6 +164,51 @@ No Aspire, inspecione `gen_ai.client.operation.duration` e `gen_ai.client.token.
 
 No Grafana, abra [Northwind · Agentes](http://127.0.0.1:3000/d/northwind-agents). O painel usa as séries acumuladas do processo para mostrar execuções, tokens e duração média. Aguarde a exportação periódica ao usar a Api. Para encerrar apenas os dashboards, execute `docker compose stop aspire grafana`.
 
+### Aula 05.1.1 · Interrupção antes da execução
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter RequestsApprovalBeforeInvokingTool`. Em [FunctionApprovalTests.cs](tests/Northwind.Infrastructure.Tests/FunctionApprovalTests.cs), o cliente simulado pede o status do pedido 10248. Somente nesse teste, `ApprovalRequiredAIFunction` protege a consulta. As três consultas da aplicação continuam automáticas.
+
+Pare após o primeiro `RunAsync`. Como no [exemplo .NET da Microsoft](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/02-agents/Agents/Agent_Step01_UsingFunctionToolsWithApprovals/Program.cs), procure `ToolApprovalRequestContent` nos conteúdos das mensagens. Inspecione `request.ToolCall` e confira o nome da função e o argumento `orderId`. A execução já devolveu o controle à aplicação e `repository.Reads` continua em zero.
+
+### Aula 05.1.2 · Aprovação e continuação na mesma sessão
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter InvokesToolAfterApprovalInSameSession`. Em `FunctionApprovalTests.cs`, pare em `request.CreateResponse(true)`. O teste simula a decisão humana e cria um `ToolApprovalResponseContent` vinculado à solicitação original. Nesse ponto, `repository.Reads` ainda vale zero.
+
+O segundo `RunAsync` recebe a decisão em uma `ChatMessage` com papel `User` e reutiliza a mesma `AgentSession`. No cliente simulado, inspecione o `FunctionResultContent` da chamada `call1`. O resultado é `Shipped` e o repositório foi consultado uma única vez.
+
+### Aula 05.1.3 · Rejeição e continuação na mesma sessão
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter DoesNotInvokeToolAfterRejection`. Em `FunctionApprovalTests.cs`, compare `request.CreateResponse(false, reason)` com a aprovação da etapa anterior. Nos dois casos, a aplicação envia a decisão à mesma sessão pelo segundo `RunAsync`.
+
+No cliente simulado, pare em `Assert.Contains(reason, result.Result?.ToString())`. O próprio framework gera um `FunctionResultContent` para a chamada `call1` com o motivo da recusa. A conversa continua e `repository.Reads` permanece em zero. A resposta final em inglês vem do cliente simulado.
+
+### Aula 05.2 · Cancelamento de pedidos
+
+Em `SupportAgentFactory`, somente `CancelOrderAsync` recebe `ApprovalRequiredAIFunction`. As três consultas continuam automáticas. A decisão vem da aplicação por `request.CreateResponse`. Declarar aprovação no texto da conversa não libera a ferramenta.
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter CancellationRequiresApprovalAndPendingOrder`. O teste usa a fábrica real, um cliente simulado e SQLite em memória. Compare a aprovação e a rejeição para o pedido 10249. Mesmo com aprovação, o pedido enviado 10248 permanece intacto e o pedido inexistente 999999 retorna `Order not found`.
+
+Após aprovação, `OrderService` carrega o pedido e `Order.TryCancel` aceita apenas pedidos pendentes. O repositório grava a data UTC somente se o pedido ainda estiver pendente. Uma segunda tentativa não sobrescreve a data original.
+
+**Banco existente** — A migration `AddOrderCancelledDate` adiciona a coluna opcional `Orders.CancelledDate`. As consultas pelo EF Core também precisam dessa coluna. Os testes em memória não aplicam a migration ao SQL Server.
+
+### Aula 05.3 · Aprovação pela API
+
+Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), use `cancelRequest` para solicitar o cancelamento de 10249. Confira `approvals[].functionName` e `arguments.orderId` antes de decidir. Comece pela rejeição. Para aprovar, faça uma nova solicitação. **A aprovação de um pedido pendente altera o banco configurado.**
+
+Em `/ask` e `/structured`, a resposta pendente tem `sessionId`, `answer: null` e `approvals`. Em ambos os streams, o evento terminal `approval_required` encerra a conexão sem `done`. Envie um POST para `/api/support/ollama/approvals` ou `/api/support/foundry/approvals` no mesmo provedor. Inclua a sessão e uma decisão por solicitação com `approvalId`, `approved` e, opcionalmente, `reason`. O servidor usa as chamadas originais e devolve JSON com a resposta textual ou estruturada, ou um novo lote de aprovações.
+
+| HTTP | Situação |
+|---|---|
+| 400 | Corpo inválido ou lote incompleto |
+| 404 | Sessão ausente, provedor diferente ou aprovação desconhecida |
+| 409 | Decisão repetida ou nova mensagem durante uma pendência |
+| 410 | Aprovação expirada após cinco minutos em uma sessão ainda ativa |
+
+O semáforo protege a decisão dentro de uma instância. A API consome o lote antes de retomar o agente. Se a resposta falhar após a execução, consulte o status do pedido antes de tentar novamente. Reiniciar o processo descarta sessões e pendências. Este laboratório não autentica o aprovador. Proteja os identificadores.
+
+Depure `ResumesApprovalAcrossRequests` e `ValidatesEntireBatchBeforeResuming` sem provedor externo. Em `SupportAgentSessions`, acompanhe `Capture` e `Resolve`. Os logs registram solicitações, decisões e expirações detectadas no próximo acesso. Compare com o log de execução da ferramenta no middleware.
+
 ### Configuração dos provedores
 
 Abra [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) e consulte o pedido 10248. Compare o status retornado por `GET /api/orders/10248` com as respostas de `POST /api/support/ollama/ask` e `POST /api/support/foundry/ask`. O status esperado é `Shipped`. Para acompanhar a consulta, coloque um ponto de interrupção em `OrderTools`.
@@ -183,10 +228,10 @@ This is a loopback-only synthetic lab with no access control.
 
 Use the .NET 10 SDK. For an existing local SQL Server, configure ConnectionStrings:Northwind in User Secrets before running these commands. For a new database, follow the Compose instructions below.
 
+In Development, the API applies pending migrations before accepting requests. EF Core creates the configured database if needed and the SQL Server login has permission. Check the target connection before starting. Set `Database__ApplyMigrations=false` to skip this step. Other environments always require a separate migration step.
+
 ```powershell
 $env:ASPNETCORE_ENVIRONMENT = "Development"
-$ef = @('--project','src/Northwind.Infrastructure','--startup-project','src/Northwind.Api')
-dotnet ef database update @ef
 dotnet run --project src/Northwind.Api
 ```
 
@@ -207,7 +252,8 @@ $env:MSSQL_SA_PASSWORD = Read-Host "Strong SQL password" -MaskInput
 docker compose up -d --wait
 $env:ConnectionStrings__Northwind = "Server=127.0.0.1,14333;Database=Northwind;User ID=sa;Password=$env:MSSQL_SA_PASSWORD;TrustServerCertificate=True"
 $ef = @('--project','src/Northwind.Infrastructure','--startup-project','src/Northwind.Api')
-dotnet ef database update @ef
+# Optional manual update before starting the API in Development
+# dotnet ef database update @ef
 ```
 
 Use PowerShell 7.1+ for MaskInput. Choose a long mixed-case password with digits and punctuation, avoiding connection string delimiters such as semicolons and quotes. Keep it for the persistent volume. Changing an environment variable won't reset an existing SQL login. Alternatively copy .env.example to .env and fill in the Compose settings. Compose reads .env, ASP.NET Core does not. Set the API connection separately, matching SQL_PORT if changed. For Development persistence use `dotnet user-secrets set "ConnectionStrings:Northwind" "$env:ConnectionStrings__Northwind" --project src/Northwind.Api`. User Secrets are local and unencrypted. Never commit credentials.

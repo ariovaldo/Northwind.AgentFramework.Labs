@@ -48,7 +48,8 @@ public class CompositionTests
     public async Task ExposesOpenApiAndIsolatesAgentScopes()
     {
         await using var app = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
-            builder.UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind"));
+            builder.UseSetting("Database:ApplyMigrations", "false")
+                .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind"));
         using var client = app.CreateClient();
         var schema = await client.GetStringAsync("/openapi/v1.json");
         Assert.Contains("/api/support/ollama/ask", schema);

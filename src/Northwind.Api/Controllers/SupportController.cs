@@ -9,6 +9,60 @@ namespace Northwind.Api.Controllers;
 [Route("api/support")]
 public sealed class SupportController : ControllerBase
 {
+    [HttpPost("ollama/approvals")]
+    public Task<IActionResult> DecideOllama([FromServices] ICustomerSupportAgent agent,
+        [FromBody] ApprovalRequest request, CancellationToken cancellationToken)
+        => DecideAsync(agent, request, cancellationToken);
+
+    [HttpPost("foundry/approvals")]
+    public Task<IActionResult> DecideFoundry([FromKeyedServices("Foundry")] ICustomerSupportAgent agent,
+        [FromBody] ApprovalRequest request, CancellationToken cancellationToken)
+        => DecideAsync(agent, request, cancellationToken);
+
+    private ObjectResult ApprovalProblem(ApprovalException exception) => exception.Error switch
+    {
+        ApprovalError.Expired => Problem(statusCode: 410, title: "Approval expired."),
+        ApprovalError.Unknown => Problem(statusCode: 404, title: "Approval not found."),
+        ApprovalError.Pending => Problem(statusCode: 409, title: "Resolve pending approvals first."),
+        ApprovalError.Duplicate => Problem(statusCode: 409, title: "Duplicate approval decision."),
+        _ => Problem(statusCode: 400, title: "Provide one decision per pending approval.")
+    };
+
+    private static AskSupportResponse ToResponse(SupportReply reply)
+        => new(reply.SessionId, reply.Approvals is null ? reply.Answer : null, reply.Approvals);
+
+    private async Task<IActionResult> DecideAsync(ICustomerSupportAgent agent, ApprovalRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.SessionId == Guid.Empty || request.Decisions.Any(d => d is null || d.ApprovalId == Guid.Empty))
+            return Problem(statusCode: 400, title: "Session and approval identifiers are required.");
+
+        try
+        {
+            var decisions = request.Decisions.Select(d => new ApprovalDecision(d.ApprovalId, d.Approved, d.Reason)).ToArray();
+            var reply = await agent.DecideAsync(request.SessionId, decisions, cancellationToken);
+            if (reply is null)
+                return Problem(statusCode: 404, title: "Support session not found or expired.");
+            return reply.Result is null ? Ok(ToResponse(reply)) : Ok(new StructuredSupportReply(reply.SessionId, reply.Result));
+        }
+        catch (ApprovalException ex)
+        {
+            return ApprovalProblem(ex);
+        }
+        catch (JsonException)
+        {
+            return Problem(statusCode: 502, title: "Invalid structured response.");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Problem(statusCode: 504, title: "The support model timed out.");
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Problem(statusCode: 503, title: "The support server or model is unavailable.");
+        }
+    }
+
     [HttpPost("ollama/ask")]
     public Task<ActionResult<AskSupportResponse>> AskOllama(
         [FromServices] ICustomerSupportAgent agent,
@@ -34,7 +88,11 @@ public sealed class SupportController : ControllerBase
                 return Problem(statusCode: 404, title: "Support session not found or expired.");
             }
 
-            return Ok(new AskSupportResponse(reply.SessionId, reply.Answer));
+            return Ok(ToResponse(reply));
+        }
+        catch (ApprovalException ex)
+        {
+            return ApprovalProblem(ex);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -92,6 +150,10 @@ public sealed class SupportController : ControllerBase
                 ? Problem(statusCode: 404, title: "Support session not found or expired.")
                 : Ok(reply);
         }
+        catch (ApprovalException ex)
+        {
+            return ApprovalProblem(ex);
+        }
         catch (JsonException)
         {
             return Problem(statusCode: 502, title: "Invalid structured response.");
@@ -126,6 +188,11 @@ public sealed class SupportController : ControllerBase
             await foreach (var part in stream)
             {
                 sessionId = part.SessionId;
+                if (part.Approvals is not null)
+                {
+                    await WriteLineAsync(new { type = "approval_required", sessionId, approvals = part.Approvals });
+                    return new EmptyResult();
+                }
                 answer = part.Result;
                 if (part.Answer.Length > 0)
                 {
@@ -142,6 +209,11 @@ public sealed class SupportController : ControllerBase
             await WriteLineAsync(structured
                 ? new { type = "done", sessionId, answer }
                 : new { type = "done", sessionId });
+        }
+        catch (ApprovalException ex) when (!Response.HasStarted)
+        {
+            Response.ContentType = null;
+            return ApprovalProblem(ex);
         }
         catch (Exception) when (cancellationToken.IsCancellationRequested)
         {
