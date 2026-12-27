@@ -1,13 +1,18 @@
+using System.Net.Http.Json;
+using Microsoft.Agents.AI;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using Northwind.Api.Contracts.Support;
 using Northwind.Application;
 using Northwind.Application.AI.Agents;
 using Northwind.Application.Orders;
 using Northwind.Infrastructure;
 
+// Tests provider configuration, service isolation and failure handling.
 public class CompositionTests
 {
     // Start the host directly so disposal cannot hide the validation error.
@@ -45,6 +50,30 @@ public class CompositionTests
     }
 
     [Fact]
+    public async Task AskRoutesUseTheirOwnChatClients()
+    {
+        await using var app = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            builder.UseSetting("Database:ApplyMigrations", "false")
+                .UseSetting("ConnectionStrings:Northwind", "Server=localhost;Database=Northwind")
+                .ConfigureServices(services =>
+                {
+                    services.AddScoped(_ => new TextSearchProvider((_, _) =>
+                        Task.FromResult<IEnumerable<TextSearchProvider.TextSearchResult>>([])));
+                    services.AddScoped<IChatClient>(_ => new ScriptedClient((_, _) => new(ChatRole.Assistant, "ollama")));
+                    services.AddKeyedSingleton<IChatClient>("Foundry", (_, _) =>
+                        new ScriptedClient((_, _) => new(ChatRole.Assistant, "foundry")));
+                }));
+        using var client = app.CreateClient();
+        foreach (var provider in new[] { "ollama", "foundry" })
+        {
+            using var response = await client.PostAsJsonAsync($"/api/support/{provider}/ask", new { message = "Hello" });
+            response.EnsureSuccessStatusCode();
+            var reply = await response.Content.ReadFromJsonAsync<AskSupportResponse>();
+            Assert.Equal(provider, reply!.Answer);
+        }
+    }
+
+    [Fact]
     public async Task ExposesOpenApiAndIsolatesAgentScopes()
     {
         await using var app = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
@@ -60,6 +89,10 @@ public class CompositionTests
         using var second = app.Services.CreateScope();
         var one = first.ServiceProvider;
         var two = second.ServiceProvider;
+        var ollamaClient = one.GetRequiredService<IChatClient>();
+        Assert.Same(ollamaClient, one.GetRequiredService<IChatClient>());
+        Assert.NotSame(ollamaClient, two.GetRequiredService<IChatClient>());
+        Assert.Same(one.GetRequiredKeyedService<IChatClient>("Foundry"), two.GetRequiredKeyedService<IChatClient>("Foundry"));
         var agent = one.GetRequiredService<ICustomerSupportAgent>();
         var foundry = one.GetRequiredKeyedService<ICustomerSupportAgent>("Foundry");
         Assert.NotSame(agent, foundry);

@@ -14,6 +14,7 @@ using Northwind.Infrastructure.AI.Knowledge;
 using Northwind.Infrastructure.AI.Tools;
 using Northwind.Infrastructure.Data.Seed;
 
+// Tests tool selection, policy retrieval and validation of structured replies.
 public class AgentTests
 {
     internal static SupportAgentFactory CreateFactory(IChatClient client, OrderTools tools, ConversationOptions settings,
@@ -474,6 +475,8 @@ public class AgentTests
     [InlineData("invalid")]
     [InlineData("{}")]
     [InlineData("""{"message":"Shipped","orders":[{"orderId":10248,"status":"Shipped"}],"followUpSuggestions":[]}""")]
+    [InlineData("""{"message":"Delivered","orders":[{"orderId":10248,"status":"Delivered","requestedDeliveryDate":"2026-01-16"}],"followUpSuggestions":[]}""")]
+    [InlineData("""{"message":"Shipped","orders":[{"orderId":10248,"status":"Shipped","requestedDeliveryDate":"2026-02-30"}],"followUpSuggestions":[]}""")]
     [InlineData("""{"message":"Hi","orders":[null],"followUpSuggestions":[]}""")]
     public async Task RejectsInvalidStructuredResponses(string json)
     {
@@ -486,6 +489,7 @@ public class AgentTests
     }
 }
 
+// Enables live service tests according to the environment configuration.
 public sealed class LiveFactAttribute : FactAttribute
 {
     public LiveFactAttribute()

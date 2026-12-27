@@ -4,20 +4,20 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Módulo 09 · Multi-Agent Systems concluído.** Próximo exercício · 10 · Comparar a mesma consulta no Ollama e no Foundry.
+**[Módulo 10 · Provider Independence](#módulo-10--provider-independence) concluído.** Para revisar, depure a troca de provedor na [Aula 10.5](#aula-105--resiliência-e-fallback-em-consultas-de-leitura) e confira quantas vezes o agente lê o pedido.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
 | `01-agent-fundamentals` | Concluída | Criar e executar um agente com `RunAsync`, definir instruções e consultar pedidos com três ferramentas. |
 | `02-agent-sessions` | Concluída | Manter sessões isoladas e configurar a redução do histórico. |
-| `03-streaming-structured-output` | Implementada | Streaming e respostas híbridas. Validação com modelos reais pendente. |
-| `04-middleware-observability` | Em andamento | 04.1 concluída. 04.2 implementada com validação local e cliente simulado. |
+| `03-streaming-structured-output` | Implementada | Validação real parcial. A 10.3 comparou respostas estruturadas com e sem streaming no Ollama e no Foundry. |
+| `04-middleware-observability` | Em andamento | 04.1 concluída. Na 04.2, testes locais com cliente simulado. No módulo 10, análise de traces reais no Grafana Tempo. |
 | `05-human-in-the-loop` | Implementada | 05.1 a 05.3 validadas localmente. Próximo exercício · Revisar o fluxo HTTP com um provedor real. |
 | `06-embeddings-rag` | Concluída | 06.4 · RAG integrado ao SupportAgent. A 06.3.2 · Knowledge Management API permanece adiada. |
 | `07-advanced-tools-mcp` | Concluída | 07.5.3 validada com falhas simuladas e API desligada no Inspector. 07.5.4 fica como melhoria futura. |
 | `08-workflows` | Concluída | 08.1 a 08.8 · Consultas, mensagens tipadas, sequência, condições, concorrência, orquestração de agentes e checkpoints. |
 | `09-multi-agent-systems` | Concluída | 09.1 a 09.5 · Handoff, Group Chat, Magentic e avaliação comparativa. |
-| `10-provider-independence` | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
+| `10-provider-independence` | Concluída | 10.1 a 10.5 · IChatClient, DI, capacidades dos modelos, avaliação comparativa e fallback simulado. |
 
 ### Como revisar a Aula 02
 
@@ -196,7 +196,7 @@ Após aprovação, `OrderService` carrega o pedido e `Order.TryCancel` aceita ap
 
 ### Aula 05.3 · Aprovação pela API
 
-Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), use `cancelRequest` para solicitar o cancelamento de 10249. Confira `approvals[].functionName` e `arguments.orderId` antes de decidir. Comece pela rejeição. Para aprovar, faça uma nova solicitação. **A aprovação de um pedido pendente altera o banco configurado.**
+Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), confira primeiro `GET /api/orders/10249`. Se o pedido já estiver cancelado, escolha um pedido fictício com status `Pending` e ajuste o ID em `cancelRequest`. Confira `approvals[].functionName` e `arguments.orderId` antes de decidir. Comece pela rejeição. Para aprovar, faça uma nova solicitação. **A aprovação de um pedido pendente altera o banco configurado.**
 
 Em `/ask` e `/structured`, a resposta pendente tem `sessionId`, `answer: null` e `approvals`. Em ambos os streams, o evento terminal `approval_required` encerra a conexão sem `done`. Envie um POST para `/api/support/ollama/approvals` ou `/api/support/foundry/approvals` no mesmo provedor. Inclua a sessão e uma decisão por solicitação com `approvalId`, `approved` e, opcionalmente, `reason`. O servidor usa as chamadas originais e devolve JSON com a resposta textual ou estruturada, ou um novo lote de aprovações.
 
@@ -724,7 +724,7 @@ O [CancellationSupportWorkflow](src/Northwind.Infrastructure/AI/Workflows/Cancel
 
 Nos [testes da Aula 08.6](tests/Northwind.Infrastructure.Tests/CancellationSupportWorkflowTests.cs), depure `SupportAgentReceivesOnlyTheCurrentOrderAndPolicyResults`. Em `BuildPrompt`, compare os trechos encontrados, a lista vazia e a pesquisa indisponível. Em `ReplyAsync`, observe a sessão criada para cada pedido.
 
-Para testar manualmente, inicie a API com `dotnet run --project src/Northwind.Api` no diretório Northwind. Execute os dois blocos da Aula 08.6 em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http). Ambos recebem `{"orderId":10249}` e retornam `orderId` e `answer`. A consulta não cancela o pedido. Compare o pedido pendente 10249 com o enviado 10248.
+Para testar manualmente, inicie a API com `dotnet run --project src/Northwind.Api` no diretório Northwind. Execute os dois blocos da Aula 08.6 em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http). Ambos recebem `{"orderId":10249}` e retornam `orderId` e `answer`. A consulta não cancela o pedido. Para comparar um pedido pendente com o enviado 10248, confirme o status atual pelo GET e use o mesmo ID pendente nas duas rotas.
 
 | POST | Modelo que redige a resposta |
 |---|---|
@@ -988,11 +988,128 @@ As quatro respostas acertaram a data em formato ISO e ressalvaram a ausência de
 
 O grupo recebeu os fatos em JSON e o agente único recebeu ferramentas. A diferença de tokens inclui essas escolhas de implementação. Duas medições por estratégia não bastam para prever a latência em produção. Para estimar custo em um provedor tarifado, aplique as tarifas de entrada e saída separadamente. A amostra local não mede custo monetário.
 
-**Conclusão do módulo 09.** Antes de trocar a arquitetura, repita a consulta com um agente que receba apenas a ferramenta de data de entrega. Mantenha o modelo, a pergunta e os critérios de qualidade. Esse experimento ainda está pendente e ajudaria a estimar quanto do consumo vem das definições de ferramentas.
+**Conclusão do módulo 09.** Antes de trocar a arquitetura, repita a consulta com um agente que receba apenas a ferramenta de data de entrega. A Aula 10.4 retoma esse experimento mantendo o modelo, a pergunta e os critérios de qualidade dentro de cada comparação.
 
-### Próximo exercício · Módulo 10 · Provider Independence
+### Módulo 10 · Provider Independence
 
-Após validar o deployment do Foundry, envie a mesma pergunta sobre o pedido 10249 às rotas de atendimento do Ollama e do Foundry. Inicie uma sessão nova em cada provedor e mantenha as mesmas instruções e ferramentas. Registre o modelo ou deployment, a ferramenta selecionada, a data retornada, a ressalva sobre a garantia, o formato, a latência e os tokens disponíveis. Use os critérios da 09.5 para comparar as respostas.
+O Northwind usa a mesma fábrica para atender com Ollama e Microsoft Foundry. A comparação do pedido 10248 mostrou por que vale conferir os fatos além do formato. Todas as 12 consultas medidas na 10.4 retornaram HTTP 200, mas só 9 responderam corretamente.
+
+| Aula | Pergunta para revisão |
+|---|---|
+| [10.1 · IChatClient](#aula-101--provider-independence-e-ichatclient) | Onde o cliente de cada SDK passa a oferecer o contrato comum? |
+| [10.2 · Injeção de dependência](#aula-102--seleção-por-dependency-injection-e-reutilização-do-agente) | Como cada rota seleciona o cliente e mantém as sessões isoladas? |
+| [10.3 · Ferramentas e schema](#aula-103--function-calling-e-structured-output) | Como confirmar se o modelo consultou o pedido antes de preencher o JSON? |
+| [10.4 · Avaliação](#aula-104--avaliação-comparativa) | Quanto mudou o consumo de tokens ao oferecer só a ferramenta de data? |
+| [10.5 · Fallback](#aula-105--resiliência-e-fallback-em-consultas-de-leitura) | Qual parte da operação pode ser repetida sem consultar o pedido de novo? |
+
+**Revisão local sem Azure, Ollama ou SQL Server.** Na pasta `Northwind`, execute os testes abaixo. O filtro inclui os dois casos simulados da 10.4 e os seis casos da 10.5. O fallback existe apenas no exemplo de teste. As rotas reais continuam usando o provedor escolhido pelo cliente.
+
+```powershell
+dotnet test tests/Northwind.Infrastructure.Tests --filter "FullyQualifiedName~ExposesExpectedToolsToModel|FullyQualifiedName~DeliveryFallbackTests"
+```
+
+### Aula 10.1 · Provider Independence e IChatClient
+
+Em [DependencyInjection.cs](src/Northwind.Infrastructure/DependencyInjection.cs), o `OllamaApiClient` implementa diretamente o [IChatClient](https://learn.microsoft.com/dotnet/ai/microsoft-extensions-ai). Para o Foundry, `AsIChatClient()` adapta o `ChatClient` do SDK OpenAI. A [SupportAgentFactory](src/Northwind.Infrastructure/AI/Agents/SupportAgentFactory.cs) recebe esse contrato, compõe a telemetria e o middleware do cliente com `AsBuilder()` e cria o agente com `AsAIAgent()`. O segundo `AsBuilder()` configura o agente. Observe nos logs quantas chamadas ao modelo ocorrem durante um único `RunAsync()`.
+
+Para repetir a comparação, confira os fatos com `GET /api/orders/10249`. Envie o mesmo corpo por POST a `/api/support/ollama/ask` e `/api/support/foundry/ask`, sem `sessionId`. A rota Foundry envia a pergunta e os resultados das ferramentas ao Azure.
+
+```json
+{"message":"What is the requested delivery date for order 10249? Use yyyy-MM-dd. Is it guaranteed?"}
+```
+
+**Resultado real da 10.1.** O pedido já estava cancelado. Os dois agentes chamaram `GetRequestedDeliveryDate` uma vez, retornaram `2026-01-17` e explicaram que a data não era garantida. A ferramenta devolve apenas a data. O Qwen também citou a descrição interna da ferramenta.
+
+| Modelo | Chamadas de chat | Tempo HTTP no cliente | Tokens de entrada | Tokens de saída |
+|---|---:|---:|---:|---:|
+| Ollama · `qwen3.5:2b` | 2 | 163,72 s | 2.284 | 607 |
+| Foundry · `your-deployment` (GPT-4.1 mini, 2025-04-14) | 2 | 17,73 s | 1.448 | 66 |
+
+O trace do agente no Grafana Tempo já agrega os tokens das duas chamadas de chat. Somá-los outra vez duplicaria a contagem. Uma execução por modelo, sem aquecimento controlado, demonstra o fluxo compartilhado. A comparação de desempenho com repetições fica para a 10.4.
+
+### Aula 10.2 · Seleção por Dependency Injection e reutilização do agente
+
+No [SupportController](src/Northwind.Api/Controllers/SupportController.cs), a rota determina qual registro de `ICustomerSupportAgent` o ASP.NET Core resolve. A chave precisa ser indicada em cada dependência que usa o registro do Foundry.
+
+| Rota | Agente e fábrica | IChatClient | Opções de conversa |
+|---|---|---|---|
+| `/api/support/ollama/ask` | Padrão, scoped | Scoped | `AI:Ollama` |
+| `/api/support/foundry/ask` | Chave `"Foundry"`, scoped | Singleton | `AI:Foundry` |
+
+Em [DependencyInjection.cs](src/Northwind.Infrastructure/DependencyInjection.cs), cada registro seleciona o cliente e a seção de configuração. O método privado `CreateSupportAgentFactory` reúne as dependências comuns. A fábrica permanece scoped porque usa ferramentas e opções do escopo atual. O cliente Foundry pode ser compartilhado sem compartilhar a conversa. [SupportAgentSessions](src/Northwind.Infrastructure/AI/Agents/SupportAgentSessions.cs) procura cada conversa pelo nome do agente e pelo ID. As duas classes de atendimento preservam nomes distintos e tratam exceções específicas dos SDKs em `AskAsync`.
+
+Os [testes de composição](tests/Northwind.Api.Tests/CompositionTests.cs) comparam dois escopos e usam respostas distintas de clientes simulados para detectar uma troca acidental de provedor nas rotas. Execute `dotnet test tests/Northwind.Api.Tests --filter FullyQualifiedName~CompositionTests` sem depender de SQL Server, Ollama ou Azure.
+
+### Aula 10.3 · Function Calling e Structured Output
+
+Execute os blocos da 10.3 em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) sem reutilizar sessões. Para a pergunta sobre status e data do pedido 10248, separe três verificações.
+
+1. **Ferramentas.** Confira os spans `execute_tool` no Grafana Tempo. Em `ask`, duas consultas específicas ou uma consulta de detalhes podem fornecer os fatos. Em `structured`, [CustomerSupportInstructions.Structured](src/Northwind.Infrastructure/AI/Instructions/CustomerSupportInstructions.cs) pede `GetOrderDetails` para cada pedido. Mudam as instruções e o formato solicitado.
+2. **Contrato.** [SupportAgentSessions](src/Northwind.Infrastructure/AI/Agents/SupportAgentSessions.cs) envia o schema com `ForJsonSchema<CustomerSupportResponse>`, verifica aprovações pendentes e valida o resultado tipado. Em streaming, aguarde `done.answer`. Um HTTP 200 seguido de `error` indica falha.
+3. **Fatos.** Compare a mensagem e os campos de `orders` com `GET /api/orders/10248`. Nesta execução, o pedido estava `Shipped` com data solicitada `2026-01-16`. Uma data diferente pode passar na validação de tipo e ainda estar errada.
+
+Os [testes de respostas inválidas](tests/Northwind.Infrastructure.Tests/AgentTests.cs) cobrem também `Delivered` fora dos status aceitos e a data impossível `2026-02-30`, com e sem streaming.
+
+**Resultados reais.** Uma execução por combinação. Todos os endpoints retornaram HTTP 200. Os quatro resultados estruturados passaram pela validação C# e ambos os streams terminaram com `done`.
+
+| Modelo | Rota | Chamadas de chat | Ferramentas executadas | Status e data corretos |
+|---|---|---:|---|---|
+| Qwen 3.5 2B | ask | 2 | GetOrderStatus, GetRequestedDeliveryDate | Sim |
+| GPT-4.1 mini | ask | 2 | GetOrderStatus, GetRequestedDeliveryDate | Sim |
+| Qwen 3.5 2B | structured | 1 | Nenhuma | Não |
+| GPT-4.1 mini | structured | 2 | GetOrderDetails | Sim |
+| Qwen 3.5 2B | structured/stream | 1 | Nenhuma | Não |
+| GPT-4.1 mini | structured/stream | 2 | GetOrderDetails | Sim |
+
+O Qwen devolveu `orders: []` nas duas respostas estruturadas. Na primeira, prometeu consultar o pedido e sugeriu cancelamento. No streaming, pediu o ID já informado e sugeriu ao cliente chamar a ferramenta. Mencionar a função no texto não a executa. O array vazio continua legítimo em saudações e consultas sem resultados. Estes casos mostram uma falha observada na combinação de ferramentas e schema, sem isolar a causa entre modelo, adaptador e instruções.
+
+### Aula 10.4 · Avaliação comparativa
+
+O Qwen 3.5 2B é um modelo pequeno para estudo. Compare primeiro as variantes dentro de cada modelo. A infraestrutura, o modelo e a tokenização mudam entre Ollama e Foundry. Três repetições por variante descrevem este laboratório e não estimam confiabilidade em produção.
+
+**Pedido 10248 · API com SQL Server e RAG.** Confira o GET e use os blocos `ask` e `structured` da 10.3. Execute uma requisição por vez e abra uma sessão nova a cada chamada. Por provedor, aqueça uma vez em cada rota e descarte esse par. Meça três pares alternando a ordem, começando por `structured`. O Foundry também usa o Ollama para embeddings. No Tempo, confira `execute_tool` e leia os tokens do span `invoke_agent` uma única vez. Conte como acerto a consulta com ferramenta que informa Shipped e 2026-01-16, inclusive no item 10248 de `orders` quando estruturado. Confira a mensagem mesmo com HTTP 200.
+
+| Modelo e rota | Acertos | Ferramentas por consulta | Mediana HTTP | Média de tokens de entrada / saída |
+|---|---:|---|---:|---:|
+| Qwen 3.5 2B · ask | 3/3 | Status e data | 121,13 s | 2.322,7 / 402 |
+| Qwen 3.5 2B · structured | 0/3 | Nenhuma | 103,27 s | 1.489 / 164,3 |
+| GPT-4.1 mini · ask | 3/3 | Status e data | 6,96 s | 1.471 / 89,3 |
+| GPT-4.1 mini · structured | 3/3 | Detalhes | 7,73 s | 2.494 / 101 |
+
+As 12 consultas medidas retornaram HTTP 200. No Qwen estruturado, o primeiro resultado declarou o pedido inexistente. Os dois seguintes trouxeram a data incorreta `2024-03-15`, um com status Shipped e outro com Pending. Os três passaram pela validação do contrato sem consultar o pedido. A menor latência nessa rota inclui trabalho omitido. No Foundry, o schema e as instruções adicionais acompanharam um aumento de tokens de entrada, embora apenas uma ferramenta tenha sido executada.
+
+**Pedido sintético 10249 · ferramentas da 09.5.** Em [ProviderEvaluationTests](tests/Northwind.Infrastructure.Tests/ProviderEvaluationTests.cs), o cliente real recebe as quatro ferramentas do atendimento ou somente `GetRequestedDeliveryDate`. `ConfigureOptions` filtra o que o modelo vê no teste. O agente mantém instruções, pergunta e histórico inicial iguais, sem RAG. O repositório em memória permite contar leituras. O tempo mede `RunAsync` e os tokens vêm de `AgentResponse.Usage`. Compare somente dentro deste experimento. Descarte a rodada zero e confira a leitura, a data ISO `2026-01-17` e a ressalva de que a entrega não é garantida. A aprovação do teste de coleta não avalia o texto.
+
+Em uma nova sessão PowerShell, escolha um provedor por vez. Para o Foundry, configure `AI__Foundry__Endpoint` e `AI__Foundry__Deployment` com os valores de `AI:Foundry` e use `Foundry` em `NORTHWIND_EVAL_PROVIDER`. Cada execução faz oito consultas, incluindo o aquecimento. A opção Foundry envia dados fictícios ao Azure e pode gerar cobrança.
+
+```powershell
+$env:AI__Ollama__Endpoint = "http://localhost:11434"
+$env:AI__Ollama__ModelName = "qwen3.5:2b"
+$env:NORTHWIND_EVAL_PROVIDER = "Ollama"
+dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~CompareDeliveryTools --logger "console;verbosity=detailed"
+Remove-Item Env:NORTHWIND_EVAL_PROVIDER
+```
+
+| Modelo | Ferramentas oferecidas | Data ISO e ressalva | Leituras nas três rodadas | Mediana de RunAsync | Média de tokens de entrada / saída |
+|---|---:|---:|---|---:|---:|
+| Qwen 3.5 2B | 4 | 2/3 | 1, 1, 1 | 53,30 s | 1.866 / 341,3 |
+| Qwen 3.5 2B | 1 | 2/3 | 1, 2, 1 | 66,50 s | 1.615 / 348,3 |
+| GPT-4.1 mini | 4 | 3/3 | 1, 1, 1 | 7,99 s | 1.046 / 53,3 |
+| GPT-4.1 mini | 1 | 3/3 | 1, 1, 1 | 7,91 s | 796 / 52 |
+
+Com uma ferramenta, a média de entrada caiu 23,9% no GPT e 13,5% no Qwen. No Qwen, cada variante teve uma resposta vazia após uma leitura. Na variante restrita, uma execução repetiu a leitura e outra acrescentou uma hipótese sobre a transportadora sem evidência. A coluna de qualidade verifica somente a data e a ausência de garantia, incluindo a ressalva de que não era possível confirmá-la. Revise também afirmações adicionais.
+
+Para uma intenção de data já identificada, oferecer apenas a consulta necessária reduziu a entrada nesta amostra. A mediana do Qwen aumentou e os acertos não melhoraram. Preserve o agente completo para perguntas abertas e confira os fatos com a aplicação quando o ID e a operação forem conhecidos.
+
+### Aula 10.5 · Resiliência e fallback em consultas de leitura
+
+O exemplo está apenas em [DeliveryFallbackTests](tests/Northwind.Infrastructure.Tests/DeliveryFallbackTests.cs). Em `AnswerAsync`, o `OrderService` lê a data uma vez. Se o pedido existe, o agente de redação da 09.3 recebe apenas o ID e a data. Em erro de conexão, HTTP 503 ou timeout identificado, o segundo cliente simulado pode redigir a resposta com os mesmos fatos. Há no máximo uma troca. Sem cliente alternativo ou se ele também falhar, o erro é propagado.
+
+O cancelamento pelo usuário impede a troca. Um pedido inexistente dispensa os modelos. Uma promessa de consulta como “I'll check” continua sendo uma falha de conteúdo que o tratamento de transporte não detecta. Para uma resposta fixa com ID conhecido, o fluxo determinístico da 08.3 já basta.
+
+As rotas reais continuam explícitas. O exemplo não transfere sessões, aprovações ou operações de escrita e não troca de modelo durante streaming. Antes de usar um provedor remoto, confirme se os dados podem sair do ambiente local. Não adicionamos retries nem circuit breaker.
+
+**Exercício de revisão.** Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~DeliveryFallbackTests`. Depure o caso 503 e confira `attempts` e `_repository.Reads`. Por que há duas tentativas de redação e só uma leitura? Compare com o cancelamento pelo usuário.
 
 ### Configuração dos provedores
 
@@ -1089,7 +1206,7 @@ Invoke-RestMethod http://localhost:5080/api/orders/10248
 Invoke-RestMethod http://localhost:5080/api/support/ollama/ask -Method Post -ContentType application/json -Body '{"message":"What is the status of order 10248?"}'
 ```
 
-Development OpenAPI is at http://localhost:5080/openapi/v1.json. Expect Shipped for 10248 and 10250, Pending for 10249, 10251 and 10252. Requested dates run from January 16 to 20, 2026 in ID order. Compare answers with GET and look for actual tool calls. [Tool support](https://ollama.com/library/qwen3.5:2b) does not guarantee reliable selection. If calls are missing, evaluate another installed tool-capable model only if resources permit. Startup validates settings, not remote capabilities.
+Development OpenAPI is at http://localhost:5080/openapi/v1.json. The initial seed sets 10248 and 10250 to Shipped and 10249, 10251 and 10252 to Pending. Approved cancellations persist, so check the current status with GET before each exercise. Requested dates run from January 16 to 20, 2026 in ID order. Compare answers with GET and look for actual tool calls. [Tool support](https://ollama.com/library/qwen3.5:2b) does not guarantee reliable selection. If calls are missing, evaluate another installed tool-capable model only if resources permit. Startup validates settings, not remote capabilities.
 
 Stop the API with Ctrl+C. Only use `docker compose down` for the optional separate SQL container.
 

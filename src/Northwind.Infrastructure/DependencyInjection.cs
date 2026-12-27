@@ -29,8 +29,10 @@ using OpenAI.Chat;
 
 namespace Northwind.Infrastructure;
 
+// Configures external integrations and database initialization.
 public static class DependencyInjection
 {
+    // Applies pending migrations in a dedicated service scope.
     public static async Task ApplyMigrationsAsync(this IServiceProvider services)
     {
         await using var scope = services.CreateAsyncScope();
@@ -38,6 +40,7 @@ public static class DependencyInjection
         await db.Database.MigrateAsync();
     }
 
+    // Registers persistence services, AI providers and support workflows.
     public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddDbContext<NorthwindDbContext>(options =>
@@ -98,14 +101,8 @@ public static class DependencyInjection
         services.AddScoped<AgentMiddleware>();
         services.AddScoped<FunctionCallingMiddleware>();
         services.AddScoped<ChatClientMiddleware>();
-        services.AddScoped(sp => new SupportAgentFactory(
-            sp.GetRequiredService<IChatClient>(),
-            sp.GetRequiredService<OrderTools>(),
-            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(OllamaOptions.SectionName),
-            sp.GetRequiredService<AgentMiddleware>(),
-            sp.GetRequiredService<FunctionCallingMiddleware>(),
-            sp.GetRequiredService<ChatClientMiddleware>(),
-            sp.GetRequiredService<TextSearchProvider>()));
+        services.AddScoped(sp => CreateSupportAgentFactory(
+            sp, sp.GetRequiredService<IChatClient>(), OllamaOptions.SectionName));
         services.AddScoped<ICustomerSupportAgent, OllamaCustomerSupportAgent>();
         services.AddScoped<ICancellationInquiry, CancellationSupportWorkflow>();
         services.AddKeyedSingleton<HttpClient>("Mcp", (_, _) =>
@@ -137,14 +134,8 @@ public static class DependencyInjection
             return new ChatClient(settings.Deployment, policy, options).AsIChatClient();
 #pragma warning restore OPENAI001
         });
-        services.AddKeyedScoped("Foundry", (sp, _) => new SupportAgentFactory(
-            sp.GetRequiredKeyedService<IChatClient>("Foundry"),
-            sp.GetRequiredService<OrderTools>(),
-            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(FoundryOptions.SectionName),
-            sp.GetRequiredService<AgentMiddleware>(),
-            sp.GetRequiredService<FunctionCallingMiddleware>(),
-            sp.GetRequiredService<ChatClientMiddleware>(),
-            sp.GetRequiredService<TextSearchProvider>()));
+        services.AddKeyedScoped("Foundry", (sp, key) => CreateSupportAgentFactory(
+            sp, sp.GetRequiredKeyedService<IChatClient>(key), FoundryOptions.SectionName));
         services.AddKeyedScoped<ICustomerSupportAgent, FoundryCustomerSupportAgent>("Foundry");
         services.AddKeyedScoped<ICancellationInquiry>("MultiAgentFoundry", (sp, _) => new MultiAgentCancellationWorkflow(
             sp.GetRequiredService<OrderService>(),
@@ -161,4 +152,15 @@ public static class DependencyInjection
             "FoundryMcpOrderStatusAgent"));
         return services;
     }
+
+    // Builds the agent factory with services for the selected provider.
+    private static SupportAgentFactory CreateSupportAgentFactory(
+        IServiceProvider sp, IChatClient client, string sectionName) => new(
+            client,
+            sp.GetRequiredService<OrderTools>(),
+            sp.GetRequiredService<IOptionsSnapshot<ConversationOptions>>().Get(sectionName),
+            sp.GetRequiredService<AgentMiddleware>(),
+            sp.GetRequiredService<FunctionCallingMiddleware>(),
+            sp.GetRequiredService<ChatClientMiddleware>(),
+            sp.GetRequiredService<TextSearchProvider>());
 }

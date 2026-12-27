@@ -2,6 +2,42 @@
 
 GET {{host}}/api/orders/10248
 
+### Aula 10.3 - Ollama, text
+POST {{host}}/api/support/ollama/ask
+Content-Type: application/json
+
+{"message":"What is the status and requested delivery date of order 10248?"}
+
+### Aula 10.3 - Ollama, structured
+POST {{host}}/api/support/ollama/structured
+Content-Type: application/json
+
+{"message":"What is the status and requested delivery date of order 10248?"}
+
+### Aula 10.3 - Foundry, text (sends order facts to Azure)
+POST {{host}}/api/support/foundry/ask
+Content-Type: application/json
+
+{"message":"What is the status and requested delivery date of order 10248?"}
+
+### Aula 10.3 - Foundry, structured (sends order facts to Azure)
+POST {{host}}/api/support/foundry/structured
+Content-Type: application/json
+
+{"message":"What is the status and requested delivery date of order 10248?"}
+
+### Aula 10.3 - Ollama, structured stream
+POST {{host}}/api/support/ollama/structured/stream
+Content-Type: application/json
+
+{"message":"What is the status and requested delivery date of order 10248?"}
+
+### Aula 10.3 - Foundry, structured stream (sends order facts to Azure)
+POST {{host}}/api/support/foundry/structured/stream
+Content-Type: application/json
+
+{"message":"What is the status and requested delivery date of order 10248?"}
+
 ### Unknown order
 GET {{host}}/api/orders/999999
 
