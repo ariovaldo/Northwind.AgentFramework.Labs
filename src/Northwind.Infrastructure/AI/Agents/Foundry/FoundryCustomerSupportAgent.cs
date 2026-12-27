@@ -24,4 +24,13 @@ internal sealed class FoundryCustomerSupportAgent(
             throw new HttpRequestException("The Foundry model is unavailable.", ex);
         }
     }
+
+    public IAsyncEnumerable<SupportReply> StreamAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
+        => sessions.StreamAsync(_agent, message, sessionId, cancellationToken);
+
+    public Task<StructuredSupportReply?> AskStructuredAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
+        => sessions.RunStructuredAsync(_agent, message, sessionId, cancellationToken);
+
+    public IAsyncEnumerable<SupportReply> StreamStructuredAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
+        => sessions.StreamAsync(_agent, message, sessionId, cancellationToken, structured: true);
 }

@@ -2,6 +2,13 @@ namespace Northwind.Infrastructure.AI.Instructions;
 
 public static class CustomerSupportInstructions
 {
+    public const string Structured = Default + "\n" + """
+        For each specific order, call GetOrderDetails even when asked only for its status or date.
+        Every item in orders must include orderId, status (Pending or Shipped) and
+        requestedDeliveryDate (yyyy-MM-dd) from the tool. Never omit any of these fields.
+        Exclude missing orders. Use an empty orders array when no orders were found or requested.
+        """;
+
     public const string Default = """
         You are Northwind's customer support assistant.
 

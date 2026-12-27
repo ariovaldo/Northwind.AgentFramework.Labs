@@ -16,6 +16,39 @@ public class ApiTests : WebApplicationFactory<Program>
     {
         public CancellationToken? Token { get; private set; }
 
+        public async Task<StructuredSupportReply?> AskStructuredAsync(string message, Guid? sessionId, CancellationToken cancellationToken)
+        {
+            var reply = await AskAsync(message, sessionId, cancellationToken);
+            return reply is null ? null : new(reply.SessionId, new(reply.Answer, [], []));
+        }
+
+        public async IAsyncEnumerable<SupportReply> StreamStructuredAsync(string message, Guid? sessionId,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var reply = await AskStructuredAsync(message, sessionId, cancellationToken);
+            if (reply is not null)
+            {
+                yield return new(reply.SessionId, System.Text.Json.JsonSerializer.Serialize(reply.Answer));
+                yield return new(reply.SessionId, "", reply.Answer);
+            }
+        }
+
+        public async IAsyncEnumerable<SupportReply> StreamAsync(string message, Guid? sessionId,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var reply = await AskAsync(message, sessionId, cancellationToken);
+            if (reply is null)
+            {
+                yield break;
+            }
+
+            yield return reply;
+            if (message == "fail")
+            {
+                throw new HttpRequestException("private");
+            }
+        }
+
         public Task<SupportReply?> AskAsync(string message, Guid? sessionId = null, CancellationToken cancellationToken = default)
         {
             Token = cancellationToken;
@@ -112,5 +145,47 @@ public class ApiTests : WebApplicationFactory<Program>
         using var source = new CancellationTokenSource();
         await new SupportController().AskOllama(agent, new("Hello"), source.Token);
         Assert.Equal(source.Token, agent.Token);
+    }
+
+    [Theory]
+    [InlineData("ollama")]
+    [InlineData("foundry")]
+    public async Task StreamsOnlyFromSelectedProvider(string provider)
+    {
+        using var client = CreateClient();
+        var url = $"/api/support/{provider}/stream";
+        var sessionId = Guid.NewGuid();
+        var response = await client.PostAsJsonAsync(url, new { message = "Hello", sessionId });
+        Assert.Equal("application/x-ndjson", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal($"{{\"type\":\"delta\",\"text\":\"Received Hello\"}}\n{{\"type\":\"done\",\"sessionId\":\"{sessionId}\"}}\n",
+            await response.Content.ReadAsStringAsync());
+        Assert.NotNull((provider == "foundry" ? foundry : agent).Token);
+        Assert.Null((provider == "foundry" ? agent : foundry).Token);
+
+        var missing = await client.PostAsJsonAsync(url, new { message = "Hello", sessionId = Guid.Empty });
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal("application/problem+json", missing.Content.Headers.ContentType?.MediaType);
+
+        var failed = await client.PostAsJsonAsync(url, new { message = "fail" });
+        Assert.Equal("{\"type\":\"delta\",\"text\":\"Received fail\"}\n{\"type\":\"error\",\"code\":\"stream_failed\"}\n",
+            await failed.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData("ollama")]
+    [InlineData("foundry")]
+    public async Task StructuredEndpointsReturnTypedAnswers(string provider)
+    {
+        using var client = CreateClient();
+        var url = $"/api/support/{provider}/structured";
+        var response = await client.PostAsJsonAsync(url, new { message = "Hello" });
+        var reply = await response.Content.ReadFromJsonAsync<StructuredSupportReply>();
+        Assert.Equal("Received Hello", reply!.Answer.Message);
+        var stream = await client.PostAsJsonAsync(url + "/stream", new { message = "Next", reply.SessionId });
+        var lines = (await stream.Content.ReadAsStringAsync()).TrimEnd().Split('\n');
+        var done = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(lines.Last());
+        Assert.Equal(reply.SessionId, done.GetProperty("sessionId").GetGuid());
+        Assert.Equal("Received Next", done.GetProperty("answer").GetProperty("message").GetString());
+        Assert.Null((provider == "foundry" ? agent : foundry).Token);
     }
 }

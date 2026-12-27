@@ -2,13 +2,13 @@
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Aula 02 · Agent Sessions e Conversation Context.** A API mantém o contexto entre requisições ao mesmo provedor.
+**Aula 03.2 · Structured Output.** Os dois provedores expõem respostas híbridas completas e em streaming.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
 | `01-agent-fundamentals` | Concluída | Criar e executar um agente com `RunAsync`, definir instruções e consultar pedidos com três ferramentas. |
 | `02-agent-sessions` | Concluída | Manter sessões isoladas e configurar a redução do histórico. |
-| `03-streaming-structured-output` | Próxima | Streaming e respostas estruturadas. |
+| `03-streaming-structured-output` | Implementada | Streaming e respostas híbridas. Validação com modelos reais pendente. |
 | `04-middleware-observability` | Planejada | Middleware e observabilidade. |
 | `05-human-in-the-loop` | Planejada | Aprovação humana. |
 | `06-embeddings-rag` | Planejada | Embeddings e RAG. |
@@ -17,7 +17,7 @@
 | `09-multi-agent-systems` | Planejada | Colaboração entre agentes. |
 | `10-provider-independence` | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
 
-### Como revisar a última aula
+### Como revisar a Aula 02
 
 1. Em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http), execute a requisição 1 do Ollama sem `sessionId`. A resposta contém `answer` e um novo `sessionId`.
 2. Execute 1a. A pergunta “What is its requested delivery date?” reutiliza o identificador. O modelo deve consultar a data solicitada do pedido 10248, 16 de janeiro de 2026.
@@ -38,7 +38,55 @@ Se a seção `Conversation` for omitida, o Ollama usa `SlidingWindow` e o Foundr
 
 Para comparar, defina `AI__Ollama__Conversation__MaxMessages=2` e reinicie a API. Na mesma sessão, consulte o pedido 10248, depois o 10250 e pergunte qual foi o primeiro pedido. Repita com `AI__Ollama__Conversation__HistoryStrategy=Summarization` em uma nova sessão após reiniciar. O resumo pode preservar o primeiro número, enquanto a janela curta pode descartá-lo. O teste `ReducesHistoryBeforeTheNextQuestion` mostra as mensagens recebidas pelo cliente sem depender das respostas de um modelo real.
 
-**Próximo exercício** — observar como a resposta chega em partes com streaming.
+### Aula 03.1 · Streaming
+
+Compare o [exemplo .NET da Microsoft](https://learn.microsoft.com/en-us/agent-framework/get-started/your-first-agent) com `SupportAgentSessions`. Em `RunAsync`, o await entrega a resposta completa. Em `RunStreamingAsync`, cada avanço do `await foreach` espera a próxima atualização. O tamanho dos trechos varia. Uma chamada de ferramenta pode produzir várias atualizações sem texto público enquanto o framework consulta o pedido e envia o resultado ao modelo.
+
+A Application expõe `IAsyncEnumerable<SupportReply>`. Uma sequência vazia indica sessão desconhecida. A Infrastructure compartilha cache, semáforo e histórico com o fluxo convencional. Só repassa texto do assistente, sem serializar os objetos de IA. O filtro distingue tipos de conteúdo, mas não consegue reconhecer informações internas que o modelo escreva como texto comum.
+
+A Api envia NDJSON, um objeto JSON por linha. Isso permite usar POST com o mesmo corpo de `ask`. SSE também suporta eventos, mas o EventSource do navegador usa GET. Texto puro dificultaria distinguir conclusão de desconexão.
+
+1. Inicie a API e execute no PowerShell com curl sem buffer.
+   ```powershell
+   '{"message":"What is the status of order 10248?"}' | curl.exe -N -H "Content-Type: application/json" --data-binary '@-' http://localhost:5080/api/support/ollama/stream
+   ```
+2. No Postman, use POST na mesma URL e Body → raw → JSON com o mesmo objeto. Envie e examine as linhas na visualização Raw. Se o cliente agrupar a saída, use curl para observar o tempo de chegada. Repita substituindo `ollama` por `foundry` com acesso ao Azure.
+3. Concatene os campos `text` das linhas `delta` sem adicionar espaços. Copie o `sessionId` de `done` para um POST em `/api/support/ollama/ask` com `{"sessionId":"<guid>","message":"What is its requested delivery date?"}`. Confira 16 de janeiro de 2026. Para o sentido inverso, execute a consulta inicial de cada provedor e o respectivo stream follow-up em Northwind.Api.http.
+4. Antes da primeira linha, sessão ausente no cache resulta em 404, timeout em 504 e falha do serviço em 503. Depois, o status HTTP já está enviado. Uma linha `error` ou o fim da conexão sem `done` indica resposta incompleta. Interrompa curl com Ctrl+C e repita com uma sessão existente para verificar a liberação do semáforo.
+
+Para depurar, pare em `SupportController.StreamAsync` no início da enumeração, em `SupportAgentSessions.StreamAsync` no acesso ao semáforo e no filtro de conteúdo, em `OrderTools` na consulta e em `WriteLineAsync` na escrita. Observe o papel e os tipos em `update.Contents`. Confira o `finally` ao cancelar. O cache só recebe sessões novas após a execução completa.
+
+### Aula 03.2 · Structured Output
+
+No [exemplo .NET da Microsoft](https://learn.microsoft.com/agent-framework/agents/structured-outputs?pivots=programming-language-csharp), `RunAsync<T>` gera o schema a partir do tipo C# e entrega o objeto em `Result`. Em `SupportAgentSessions.RunStructuredAsync`, T é `CustomerSupportResponse`. O identificador de sessão é fornecido pela aplicação. Function Calling consulta os dados e Structured Output define o formato da resposta.
+
+Execute os exemplos structured em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) ou use o Postman com POST em `/api/support/ollama/structured`, Body → raw → JSON.
+
+```json
+{"message":"What is the status and requested delivery date of order 10248?"}
+```
+
+Exemplo de resposta possível.
+
+```json
+{
+  "sessionId": "f253c05b-1374-47e3-a35c-bfb69efab257",
+  "answer": {
+    "message": "Order 10248 has shipped.",
+    "orders": [{"orderId":10248,"status":"Shipped","requestedDeliveryDate":"2026-01-16"}],
+    "followUpSuggestions": ["Can you check another order?"]
+  }
+}
+```
+
+1. Compare os pedidos 10248 e 10249 com os respectivos GETs. Experimente também uma saudação e um pedido inexistente. Nesses dois casos espere `orders: []`. As sugestões podem ser vazias.
+2. Envie o mesmo corpo com o `sessionId` recebido para `/api/support/ollama/structured/stream`. Pergunte qual pedido foi enviado. Use curl com `-N` como na Aula 03.1. Cada `delta.text` traz um fragmento provisório de JSON. Consuma o objeto completo em `done.answer`. Volte ao `/ask` na mesma sessão para verificar o histórico.
+3. Repita com `foundry` e uma nova sessão. Confirme no breakpoint de `OrderTools` se o modelo realmente consultou os dados. O suporte à combinação de ferramentas e schema depende do modelo e do provedor. Os testes determinísticos simulam o cliente de IA.
+4. Em `SupportAgentSessions.StreamAsync`, inspecione `ChatResponseFormat.ForJsonSchema<CustomerSupportResponse>` e a montagem por `ToAgentResponse()`. Apenas o fluxo estruturado guarda as atualizações para obter o resultado tipado ao final. O schema é definido por execução, preservando as outras rotas e os redutores.
+
+O método `Validate` verifica campos obrigatórios, status, identificadores e datas. JSON inválido ou campos incompatíveis geram HTTP 502 antes do início da resposta ou `error` com código `invalid_response` após o primeiro fragmento. Descarte os fragmentos sem `done`. A validação de formato não compara os valores com o banco.
+
+**Próximo exercício** — validar os quatro cenários nos dois provedores antes de iniciar a Aula 04.
 
 ### Configuração dos provedores
 

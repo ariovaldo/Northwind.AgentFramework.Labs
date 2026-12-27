@@ -25,8 +25,10 @@ public class AgentTests
         }
     }
 
-    [Fact]
-    public async Task RunsAgentAndReturnsStructuredResultToModel()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunsAgentAndReturnsStructuredResultToModel(bool stream)
     {
         var repository = new Repository();
         var tools = new OrderTools(new OrderService(repository));
@@ -46,13 +48,22 @@ public class AgentTests
             var json = Assert.IsType<JsonElement>(result.Result);
             Assert.Equal(10248, json.GetProperty("orderId").GetInt32());
             Assert.Equal("Shipped", json.GetProperty("status").GetString());
-            return new(ChatRole.Assistant, "Ready");
+            return new(ChatRole.Assistant, [new TextReasoningContent("private"), new TextContent("Ready")]);
         });
         var factory = new SupportAgentFactory(client, tools, Conversation());
         Assert.Equal("CustomerSupportAgent", factory.CreateCustomerSupportAgent().Name);
         using var cache = new MemoryCache(new MemoryCacheOptions());
         var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
-        Assert.Equal("Ready", (await agent.AskAsync("Details of order 10248"))!.Answer);
+        const string question = "Details of order 10248";
+        if (stream)
+        {
+            var parts = await agent.StreamAsync(question).ToListAsync();
+            Assert.Equal("Ready", string.Concat(parts.Select(p => p.Answer)));
+        }
+        else
+        {
+            Assert.Equal("Ready", (await agent.AskAsync(question))!.Answer);
+        }
         Assert.Equal(2, calls);
         Assert.Equal(1, repository.Reads);
     }
@@ -90,6 +101,60 @@ public class AgentTests
         var response = await agent.RunAsync("What is the status of order 10248?", cancellationToken: timeout.Token);
         Assert.True(repository.Reads > 0);
         Assert.Contains("shipped", response.Text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StructuredTurnUsesSchemaToolsAndSharedHistory(bool stream)
+    {
+        var repository = new Repository();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            if (messages.Last().Text == "Next")
+            {
+                Assert.Contains(messages, m => m.Text.Contains("Shipped"));
+                Assert.False(options?.ResponseFormat is ChatResponseFormatJson);
+                return new(ChatRole.Assistant, "OK");
+            }
+
+            Assert.IsType<ChatResponseFormatJson>(options!.ResponseFormat);
+            Assert.Contains("requestedDeliveryDate", options.Instructions);
+            if (!messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Any())
+            {
+                var tool = options.Tools!.Single(t => t.Name.Contains("Details"));
+                return new(ChatRole.Assistant, [new FunctionCallContent("call1", tool.Name,
+                    new Dictionary<string, object?> { ["orderId"] = 10248 })]);
+            }
+
+            return new(ChatRole.Assistant, """
+                {"message":"Shipped","orders":[{"orderId":10248,"status":"Shipped","requestedDeliveryDate":"2026-01-16"}],"followUpSuggestions":[]}
+                """);
+        });
+        var factory = new SupportAgentFactory(client, new OrderTools(new OrderService(repository)), Conversation());
+        var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
+        var last = stream ? (await agent.StreamStructuredAsync("Order 10248").ToListAsync()).Last() : null;
+        var reply = stream ? null : await agent.AskStructuredAsync("Order 10248");
+        var answer = last?.Result ?? reply!.Answer;
+        Assert.Equal(new DateOnly(2026, 1, 16), Assert.Single(answer.Orders).RequestedDeliveryDate);
+        Assert.Equal(1, repository.Reads);
+        Assert.Equal("OK", (await agent.AskAsync("Next", last?.SessionId ?? reply!.SessionId))!.Answer);
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("{}")]
+    [InlineData("""{"message":"Shipped","orders":[{"orderId":10248,"status":"Shipped"}],"followUpSuggestions":[]}""")]
+    [InlineData("""{"message":"Hi","orders":[null],"followUpSuggestions":[]}""")]
+    public async Task RejectsInvalidStructuredResponses(string json)
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var client = new ScriptedClient((_, _) => new(ChatRole.Assistant, json));
+        var factory = new SupportAgentFactory(client, new OrderTools(new OrderService(new Repository())), Conversation());
+        var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
+        await Assert.ThrowsAnyAsync<JsonException>(() => agent.AskStructuredAsync("Hello"));
+        await Assert.ThrowsAnyAsync<JsonException>(() => agent.StreamStructuredAsync("Hello").ToListAsync().AsTask());
     }
 }
 

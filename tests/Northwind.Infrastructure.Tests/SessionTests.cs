@@ -142,4 +142,33 @@ public class SessionTests
         await busy;
         Assert.NotNull(await CreateAgent().AskAsync("Next", id));
     }
+
+    [Fact]
+    public async Task SharesHistoryAndReleasesSessionAfterInterruptedStream()
+    {
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        ChatMessage[] history = [];
+        using var client = new ScriptedClient((_, messages) =>
+        {
+            history = messages;
+            return new(ChatRole.Assistant, "Shipped");
+        });
+        var factory = new SupportAgentFactory(client, CreateTools(), AgentTests.Conversation());
+        var agent = new OllamaCustomerSupportAgent(factory, new SupportAgentSessions(cache));
+        var first = await agent.StreamAsync("Order 10248").ToListAsync();
+        var id = first.First().SessionId;
+        await agent.AskAsync("Date?", id);
+        Assert.Contains(history, m => m.Text == "Order 10248");
+
+        using var source = new CancellationTokenSource();
+        await using (var stream = agent.StreamAsync("Again", id, source.Token).GetAsyncEnumerator())
+        {
+            Assert.True(await stream.MoveNextAsync());
+            Assert.Contains(history, m => m.Text == "Date?");
+            source.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.MoveNextAsync().AsTask());
+        }
+
+        Assert.NotNull(await agent.AskAsync("Retry", id).WaitAsync(TimeSpan.FromSeconds(5)));
+    }
 }
