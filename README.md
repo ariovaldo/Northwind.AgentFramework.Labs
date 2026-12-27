@@ -4,7 +4,7 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 
 ## Progresso das aulas de Microsoft Agent Framework
 
-**Aula 06.4 concluída · RAG integrado ao SupportAgent.** Validamos o fluxo com clientes simulados e com Ollama e SQL Server reais. As citações ainda variam entre execuções.
+**Aula 07.5.3 concluída · Falhas HTTP e resultados de negócio.** Próximo exercício · 07.5.4 · Testes complementares.
 
 | Aula | Progresso | Conteúdo |
 |---|---|---|
@@ -14,7 +14,7 @@ Para carregar a base de conhecimento após clonar o projeto, siga [Como indexar 
 | `04-middleware-observability` | Em andamento | 04.1 concluída. 04.2 implementada com validação local e cliente simulado. |
 | `05-human-in-the-loop` | Implementada | 05.1 a 05.3 validadas localmente. Próximo exercício · Revisar o fluxo HTTP com um provedor real. |
 | `06-embeddings-rag` | Concluída | 06.4 · RAG integrado ao SupportAgent. A 06.3.2 · Knowledge Management API permanece adiada. |
-| `07-advanced-tools-mcp` | Planejada | Ferramentas avançadas e MCP. |
+| `07-advanced-tools-mcp` | Em andamento | 07.5.3 validada com falhas simuladas e API desligada no Inspector. Próxima etapa · 07.5.4 · Testes complementares. |
 | `08-workflows` | Planejada | Workflows. |
 | `09-multi-agent-systems` | Planejada | Colaboração entre agentes. |
 | `10-provider-independence` | Parcial | Ollama e Foundry têm rotas próprias e compartilham instruções e ferramentas. Falta validar o deployment no Azure e comparar as respostas. |
@@ -452,6 +452,174 @@ O modelo acertou 30 dias corridos e 48 horas nos dois limites. Ao inspecionar as
 O [PolicyContext](src/Northwind.Infrastructure/AI/Knowledge/PolicyContext.cs) agora usa `RecentMessageMemoryLimit = 1` para incluir a última mensagem do usuário na pesquisa. Ao retomar uma aprovação, o agente usa a mesma sessão sem o provider de pesquisa para evitar repetir a consulta anterior.
 
 **Revisão opcional da 06.4** · Repetir os testes no Postman com o limite 1, usando uma sessão nova por cenário. Comparar a continuidade da conversa e a mudança de assunto, por exemplo de devolução para horário de atendimento.
+
+### Aula 07.1.1 · Multiple e Sequential Tool Calls
+
+Execute `dotnet test tests/Northwind.Infrastructure.Tests --filter FullyQualifiedName~CorrelatesOrderStatusesByCallId`. Em [AgentTests.cs](tests/Northwind.Infrastructure.Tests/AgentTests.cs), o cliente simulado decide quando pedir cada consulta. O agente real executa `GetOrderStatus` duas vezes em um único `RunAsync`.
+
+| `requestTogether` | O que o cliente recebe na segunda interação | Total de chamadas ao cliente |
+|---|---|---|
+| `true` | Os dois resultados. Já pode responder. | 2 |
+| `false` | Apenas o resultado de 10248. Ainda precisa solicitar 10249. | 3 |
+
+Pare em `if (modelCalls == 1)` quando `modelCalls == 2` e inspecione `results`. Cada `FunctionResultContent` mantém o `CallId` do respectivo `FunctionCallContent`. Ao final, `call1` corresponde a 10248 (Shipped) e `call2` a 10249 (Pending). A correlação independe da posição dos resultados. Pedir duas consultas juntas não implica execução paralela.
+
+### Aula 07.1.2 · Tool Choice e controle de execução
+
+Em [AgentTests.cs](tests/Northwind.Infrastructure.Tests/AgentTests.cs), passe `ChatClientAgentRunOptions` a `RunAsync` e inspecione `options` dentro do `ScriptedClient`. O modo padrão (`null`) equivale a `Auto`.
+
+- `DisablesToolChoiceForOneRunOnly` pede uma resposta sem ferramentas com `None`. Na próxima execução da mesma sessão, o agente volta a `Auto`.
+- `RequiresAToolInitiallyAndAllowsSequentialLookups` usa `RequireAny` para exigir uma ferramenta à escolha do modelo. Depois do primeiro resultado, o modo volta a `Auto`. O cliente simulado pede outra consulta e então responde.
+
+Nas três interações do segundo teste, [AllowMultipleToolCalls](https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.ai.chatoptions.allowmultipletoolcalls) permanece em `false`. A opção pede ao provedor no máximo uma chamada por resposta. O total de consultas no turno pode ser maior. A execução concorrente é uma decisão separada, controlada por `FunctionInvokingChatClient.AllowConcurrentInvocation`.
+
+Os testes verificam as opções que chegam ao cliente. O suporte de cada provedor a [ChatToolMode](https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.ai.chattoolmode) precisa de validação real. A aprovação humana para cancelar pedidos continua independente da escolha da ferramenta.
+
+### Aula 07.1.3 · Limites e tratamento de falhas
+
+Em [AgentTests.cs](tests/Northwind.Infrastructure.Tests/AgentTests.cs), compare os dois casos de `DistinguishesMissingOrderFromToolFailure`. Pare depois de `Assert.Single` e examine o mesmo `CallId` nos dois cenários.
+
+| Cenário | `result.Result` | `result.Exception` |
+|---|---|---|
+| Pedido inexistente | `Order not found` | `null` |
+| Falha simulada de leitura | Mensagem genérica, sem o diagnóstico privado | `InvalidOperationException` |
+
+Com `IncludeDetailedErrors` no padrão `false`, a exceção continua acessível localmente. O teste verifica o texto do resultado que chega ao cliente simulado. Após a falha, o cliente pode responder sem repetir a consulta.
+
+Os dois testes seguintes configuram o [FunctionInvokingChatClient](https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.ai.functioninvokingchatclient) obtido por `agent.GetService<FunctionInvokingChatClient>()` antes de executar o agente de teste.
+
+- `LimitsRepeatedStatusRequests` solicita o mesmo status enquanto houver ferramentas disponíveis. Com `MaximumIterationsPerRequest = 2` na versão 10.11.1, observe duas consultas e uma terceira interação sem ferramentas para concluir a resposta. Cada rodada pode conter mais de uma chamada de ferramenta, como na 07.1.1.
+- `StopsImmediatelyWhenNoToolErrorsAreAllowed` define `MaximumConsecutiveErrorsPerRequest = 0`. A primeira exceção de leitura chega ao chamador de `RunAsync` após uma única tentativa.
+
+Os limites são locais aos testes. A configuração de produção permanece inalterada.
+
+### Aula 07.2 · MCP Fundamentals
+
+Hoje, o `SupportAgentFactory` registra `OrderTools.GetOrderStatusAsync` com `AIFunctionFactory.Create`. O Function Calling permite ao modelo solicitar a consulta. O [Model Context Protocol](https://modelcontextprotocol.io/docs/learn/architecture) padroniza como uma aplicação descobre e usa capacidades de outro processo.
+
+```text
+Atual     SupportAgent → OrderTools → OrderService
+07.4      McpOrderStatusAgent → MCP Client → Northwind.McpServer
+07.5      Northwind.McpServer → HttpClient → Northwind.Api → OrdersController → OrderService
+```
+
+Para o pedido 10248, compare a descoberta (`tools/list`, nome, descrição e esquema de entrada) com a execução (`tools/call`, nome e argumentos). O Host escolhe quais ferramentas oferecer ao modelo. No [exemplo .NET do Agent Framework](https://learn.microsoft.com/en-us/agent-framework/agents/tools/local-mcp-tools), o cliente do [SDK oficial C#](https://github.com/modelcontextprotocol/csharp-sdk) usa `ListToolsAsync()` para obter ferramentas compatíveis com `AITool`.
+
+Uma Tool consulta o status. Um Resource pode disponibilizar uma política por URI. Um Prompt pode oferecer um modelo de mensagem de atendimento. O transporte `stdio` usa a entrada e a saída padrão de um processo filho. Streamable HTTP permite acessar um servidor independente por HTTP.
+
+**Exercício de revisão.** Em que momento o pedido 10248 é consultado? Qual camada decide o status? Por que descobrir uma ferramenta de cancelamento não concede autorização para executá-la?
+
+**Decisão arquitetural.** O `Northwind.McpServer` será um serviço ASP.NET Core independente da `Northwind.Api`, com endpoint `/mcp` via Streamable HTTP. Assim, vários consumidores poderão compartilhar o servidor e ele poderá ser implantado separadamente.
+
+### Aula 07.3.1 · Projeto ASP.NET Core e SDK MCP
+
+O [Northwind.McpServer](src/Northwind.McpServer/Northwind.McpServer.csproj) herda `net10.0` de `Directory.Build.props`. A versão do [SDK MCP para ASP.NET Core](https://www.nuget.org/packages/ModelContextProtocol.AspNetCore/2.5.0) fica em `Directory.Packages.props`. O projeto não referencia as camadas internas do Northwind.
+
+### Aula 07.3.2 · Streamable HTTP
+
+No [Program.cs](src/Northwind.McpServer/Program.cs), `AddMcpServer()` registra os serviços MCP e `WithHttpTransport()` configura o transporte HTTP antes de `Build()`. Depois, `MapMcp("/mcp")` associa a rota ao protocolo. O padrão do SDK 2.5.0 é stateless. O servidor não mantém estado de transporte entre requisições. As sessões do SupportAgent continuam independentes.
+
+Após o build, execute na pasta Northwind e mantenha o servidor restrito à máquina local enquanto não houver autenticação.
+
+```powershell
+dotnet run --project src/Northwind.McpServer --no-build
+```
+
+Em outro PowerShell, simule um cliente da revisão `2025-11-25` com uma mensagem de inicialização. Abrir a URL no navegador envia um GET e não executa esta operação.
+
+```powershell
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"northwind-check","version":"1.0"}}}' |
+    curl.exe --max-time 6 -i -sS -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data-binary '@-' http://127.0.0.1:5090/mcp
+```
+
+Confira HTTP 200 e, no evento `message`, o mesmo `id` 1 e `result.serverInfo.name` igual a `Northwind.McpServer`. Na 07.3.2, `capabilities` anuncia apenas `logging`. Encerre com Ctrl+C no primeiro terminal.
+
+### Aula 07.3.3 · Primeira ferramenta MCP
+
+Em [OrderTools.cs](src/Northwind.McpServer/Tools/OrderTools.cs), `[McpServerToolType]` identifica a classe de ferramentas e `[McpServerTool]` expõe o método. O registro explícito `.WithTools<OrderTools>()` segue o [exemplo oficial em C#](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/samples/AspNetCoreMcpServer/Program.cs). O SDK usa `Description` e a assinatura para descrever a operação e gerar o esquema de entrada. `ReadOnly = true` informa ao cliente que a consulta é de leitura.
+
+#### Como testar com o MCP Inspector
+
+Desde a 07.5.2, executar a ferramenta exige a Northwind.Api e consulta o banco. Para repetir os cenários sem banco, use os testes da 07.5.2. A descoberta das ferramentas continua funcionando apenas com o servidor MCP.
+
+Se a versão anterior do servidor ainda estiver em execução, pare-a com Ctrl+C. Na pasta Northwind, inicie o servidor com a ferramenta registrada.
+
+```powershell
+dotnet run --project src/Northwind.McpServer
+```
+
+Em outro terminal, com Node.js e npm instalados, inicie o [MCP Inspector](https://github.com/modelcontextprotocol/inspector).
+
+```powershell
+npx -y @modelcontextprotocol/inspector
+```
+
+1. Abra a URL completa exibida pelo Inspector no terminal. Mantenha os dois processos em execução.
+2. Selecione **Streamable HTTP**, informe `http://127.0.0.1:5090/mcp` e clique em **Connect**.
+3. Em **Tools**, clique em **List Tools** se necessário. A lista deve conter apenas `GetOrderStatus`.
+4. Selecione a ferramenta, preencha o campo inteiro obrigatório `orderId` e clique em **Run Tool**. Teste com 10248 e depois com 99999.
+
+**Validação manual da 07.3.3 no Inspector e no Postman.** Na simulação original, o pedido 10248 retornou `Shipped` e o 99999 retornou `Order not found`.
+
+### Aula 07.3.4 · Testes de descoberta e execução
+
+Em [OrderToolTests.cs](tests/Northwind.McpServer.Tests/OrderToolTests.cs), `WebApplicationFactory<Program>` inicia o servidor em memória. O `HttpClient` criado pela fábrica leva as mensagens do `McpClient` oficial até `/mcp` via `HttpClientTransport`. Não é preciso iniciar o Inspector ou ocupar uma porta. Na pasta Northwind, execute `dotnet test tests/Northwind.McpServer.Tests`.
+
+- `ListToolsAsync()` confirma que apenas `GetOrderStatus` está disponível, com indicação de leitura e `orderId` inteiro obrigatório.
+- `CallToolAsync()` devolve `Shipped` para 10248 e `Order not found` para 99999. Ambos são resultados de negócio válidos.
+- Uma ferramenta desconhecida gera `McpProtocolException` com `InvalidParams`. Omitir `orderId` na ferramenta conhecida devolve um resultado com `IsError` verdadeiro.
+
+### Aula 07.4 · MCP Client no Agent Framework
+
+O [McpOrderInquiry](src/Northwind.Infrastructure/AI/Agents/McpOrderInquiry.cs) abre um cliente por pergunta e reutiliza o transporte HTTP subjacente via `HttpClient`. A configuração `AI:Mcp:Endpoint` aponta para `http://127.0.0.1:5090/mcp`. O cliente [ModelContextProtocol.Core 2.4.1](https://www.nuget.org/packages/ModelContextProtocol.Core/2.4.1) mantém Microsoft.Extensions.AI.Abstractions 10.11.1 no agente. O servidor independente usa o SDK 2.5.0.
+
+Como no [exemplo .NET](https://learn.microsoft.com/en-us/agent-framework/agents/tools/local-mcp-tools), `ListToolsAsync()` devolve ferramentas compatíveis com `AITool`. A fábrica recebe somente `GetOrderStatus`. O cliente permanece aberto até o fim de `RunAsync`, quando o framework já processou as chamadas solicitadas pelo modelo. Falhas de conexão na descoberta ou ausência da ferramenta retornam HTTP 503 sem recorrer às funções locais.
+
+Para comparar os fluxos, inicie o servidor MCP e a API com `Database__ApplyMigrations=false`. Com Ollama disponível, envie a pergunta do pedido 10248 para `POST /api/support/mcp/ollama/ask` em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http). Reutilize o `sessionId` apenas na mesma rota. O agente MCP consulta apenas o status, sem RAG ou cancelamento. O fluxo local mantém suas ferramentas, políticas e aprovações.
+
+Para validar sem modelos, banco ou portas externas, execute `dotnet test tests/Northwind.Api.Tests --filter FullyQualifiedName~McpSupportTests`. Os [testes](tests/Northwind.Api.Tests/McpSupportTests.cs) simulam o chat e as respostas HTTP do MCP, verificam a chamada, o isolamento das sessões e os casos de indisponibilidade.
+
+#### MCP com Foundry
+
+Use `POST /api/support/mcp/foundry/ask` com o mesmo corpo da rota MCP do Ollama. O exemplo em [Northwind.Api.http](src/Northwind.Api/Northwind.Api.http) consulta o pedido 10250. Essa rota usa a configuração `AI:Foundry` existente e envia a pergunta e os resultados das ferramentas ao Azure. Use apenas dados fictícios autorizados.
+
+Os dois provedores reutilizam [McpOrderInquiry](src/Northwind.Infrastructure/AI/Agents/McpOrderInquiry.cs) e oferecem apenas `GetOrderStatus`. Cada rota mantém seu próprio histórico. Um `sessionId` de outra rota retorna HTTP 404. Os testes de `McpSupportTests` substituem ambos os clientes de chat e o transporte HTTP do MCP. Na validação manual com Foundry, o trace do Aspire mostrou duas chamadas ao modelo, com a execução de `GetOrderStatus` entre elas.
+
+### Aula 07.5.1 · Cliente HTTP tipado no servidor MCP
+
+O [Program.cs](src/Northwind.McpServer/Program.cs) registra `AddHttpClient<NorthwindApiClient>()`. A [IHttpClientFactory](https://learn.microsoft.com/en-us/dotnet/core/extensions/httpclient-factory) fornece o cliente configurado ao [NorthwindApiClient](src/Northwind.McpServer/Clients/NorthwindApiClient.cs), que envia `GET api/orders/{orderId}` e lê apenas o campo `status` do JSON.
+
+Os endereços têm funções distintas. Na API, `AI:Mcp:Endpoint` aponta para o servidor MCP na porta 5090. No servidor MCP, `NorthwindApi:BaseAddress` aponta para a REST API em `http://localhost:5080/`. Para alterar a base, defina `NorthwindApi__BaseAddress` no processo do servidor MCP e inclua a barra final.
+
+Execute `dotnet test tests/Northwind.McpServer.Tests --filter FullyQualifiedName~NorthwindApiClientTests`. O [teste](tests/Northwind.McpServer.Tests/NorthwindApiClientTests.cs) verifica a configuração, o método GET, a URL e a leitura de `Pending` para um pedido fictício. O handler simulado evita chamadas de rede.
+
+### Aula 07.5.2 · GetOrderStatus via REST
+
+O SDK cria [OrderTools](src/Northwind.McpServer/Tools/OrderTools.cs) com o cliente tipado a cada chamada. O método C# agora é assíncrono. O nome público continua `GetOrderStatus` e o único argumento continua `orderId`. O SDK fornece o `CancellationToken`, que acompanha a consulta HTTP. Para preservar o contrato, o cliente traduz HTTP 404 em `null` e a ferramenta devolve `Order not found`.
+
+Execute `dotnet test tests/Northwind.McpServer.Tests --filter FullyQualifiedName~OrderToolTests`. Depure `ReturnsBusinessResult` e acompanhe `GetOrderStatusAsync` na ferramenta e no cliente. O HTTP simulado devolve `Shipped` para 10248, `Pending` para 10249 e HTTP 404 para 99999. Esses valores pertencem aos testes.
+
+Na validação manual com Ollama, o pedido 10250 retornou `Shipped` na REST API, na ferramenta MCP e na resposta do agente. Após alterar o código, pare o servidor anterior com Ctrl+C antes de recompilar. Uma instância antiga pode continuar servindo dados simulados ou bloquear o executável no Windows (MSB3026).
+
+### Aula 07.5.3 · Falhas HTTP e resultados de negócio
+
+O [cliente REST](src/Northwind.McpServer/Clients/NorthwindApiClient.cs) reconhece os estados do contrato Northwind. A [ferramenta](src/Northwind.McpServer/Tools/OrderTools.cs) traduz as falhas esperadas em `McpException` com uma mensagem segura. O SDK inclui o nome da ferramenta e devolve `CallToolResult.IsError` verdadeiro ao cliente MCP. O cancelamento solicitado pelo chamador continua a ser propagado.
+
+| Resposta ou falha da REST API | Resultado de GetOrderStatus | IsError |
+|---|---|---|
+| HTTP 200 com status válido | Pending, Shipped ou Cancelled | Não |
+| HTTP 404 | Order not found | Não |
+| HTTP 500 ou falha de conexão | The order service is unavailable. | Sim |
+| Tempo limite excedido | The order status request timed out. | Sim |
+| JSON inválido, status ausente ou desconhecido | The order service returned an invalid response. | Sim |
+
+Execute `dotnet test tests/Northwind.McpServer.Tests --filter FullyQualifiedName~OrderToolTests`. Compare `ReturnsBusinessResult` com `ReturnsSafeToolErrorForApiFailure` em [OrderToolTests.cs](tests/Northwind.McpServer.Tests/OrderToolTests.cs). Os números de pedido usados para provocar falhas existem apenas no handler de teste. Os resultados da tabela descrevem o protocolo MCP. A resposta final do modelo pode variar.
+
+Para reproduzir uma falha de conexão, mantenha apenas o servidor MCP em execução com o perfil de desenvolvimento e chame `GetOrderStatus` pelo Inspector. Verifique `isError: true` e a mensagem `The order service is unavailable.`. O erro JSON-RPC `-32603` indica outra falha. Se o console mostrar `Cannot open log for source '.NET Runtime'`, confira o ambiente. O [perfil Development](src/Northwind.McpServer/appsettings.Development.json) desativa apenas a gravação no Event Log do Windows para evitar que uma falha de permissão oculte o erro da ferramenta. Os logs de console continuam ativos.
+
+**Validação manual no Inspector.** Com a API da porta 5080 desligada e o MCP ativo na 5090, a descoberta continuou disponível. Ao executar a ferramenta, o Inspector exibiu `An error occurred invoking 'GetOrderStatus': The order service is unavailable.` A resposta MCP continha `isError: true`. Para comparar com o caso de pedido inexistente, reinicie a API com `Database__ApplyMigrations=false` e consulte um ID ausente. O resultado esperado é `Order not found` sem erro da ferramenta.
+
+**Próximo exercício · 07.5.4.** Complementar a cobertura do cliente HTTP com cenários de cancelamento e respostas incompletas.
 
 ### Configuração dos provedores
 

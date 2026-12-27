@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
@@ -41,10 +42,13 @@ public class AgentTests
             => throw new NotSupportedException();
 
         public int Reads { get; private set; }
+        public Exception? ReadFailure { get; init; }
 
         public Task<Order?> GetByIdAsync(int orderId, CancellationToken cancellationToken = default)
         {
             Reads++;
+            if (ReadFailure is not null)
+                throw ReadFailure;
             return Task.FromResult(OrderSeedData.Orders.SingleOrDefault(o => o.Id == orderId));
         }
     }
@@ -147,6 +151,200 @@ public class AgentTests
             $"{prefix} ended"
         ], events);
     }
+
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 3)]
+    public async Task CorrelatesOrderStatusesByCallId(bool requestTogether, int expectedModelCalls)
+    {
+        var repository = new Repository();
+        var tools = new OrderTools(new OrderService(repository));
+        int modelCalls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            modelCalls++;
+            var results = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>()
+                .ToDictionary(r => r.CallId, r => r.Result?.ToString());
+
+            if (modelCalls == 1)
+            {
+                var calls = new List<AIContent> { Status("call1", 10248) };
+                if (requestTogether)
+                    calls.Add(Status("call2", 10249));
+                return new(ChatRole.Assistant, calls);
+            }
+
+            Assert.Equal("Shipped", results["call1"]);
+            if (!requestTogether && modelCalls == 2)
+            {
+                Assert.Single(results);
+                return new(ChatRole.Assistant, [Status("call2", 10249)]);
+            }
+
+            Assert.Equal(2, results.Count);
+            Assert.Equal("Pending", results["call2"]);
+            return new(ChatRole.Assistant, $"10248 {results["call1"]}, 10249 {results["call2"]}");
+
+            FunctionCallContent Status(string callId, int orderId)
+            {
+                var tool = options!.Tools!.OfType<AIFunction>().Single(t => t.Name == "GetOrderStatus");
+                return new(callId, tool.Name, new Dictionary<string, object?> { ["orderId"] = orderId });
+            }
+        });
+        var agent = CreateFactory(client, tools, Conversation()).CreateCustomerSupportAgent();
+        var session = await agent.CreateSessionAsync();
+
+        var response = await agent.RunAsync("What is the status of orders 10248 and 10249?", session);
+
+        Assert.Equal("10248 Shipped, 10249 Pending", response.Text);
+        Assert.Equal(expectedModelCalls, modelCalls);
+        Assert.Equal(2, repository.Reads);
+    }
+
+    [Fact]
+    public async Task DisablesToolChoiceForOneRunOnly()
+    {
+        var repository = new Repository();
+        var tools = new OrderTools(new OrderService(repository));
+        int calls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            var mode = options!.ToolMode ?? ChatToolMode.Auto;
+            Assert.Equal(++calls == 1 ? ChatToolMode.None : ChatToolMode.Auto, mode);
+            return new(ChatRole.Assistant, "Please provide the order ID.");
+        });
+        var agent = CreateFactory(client, tools, Conversation()).CreateCustomerSupportAgent();
+        var session = await agent.CreateSessionAsync();
+        var options = new ChatClientAgentRunOptions(new ChatOptions { ToolMode = ChatToolMode.None });
+
+        await agent.RunAsync("Where is my order?", session, options);
+        await agent.RunAsync("What information do you need?", session);
+
+        Assert.Equal(2, calls);
+        Assert.Equal(0, repository.Reads);
+    }
+
+    [Fact]
+    public async Task RequiresAToolInitiallyAndAllowsSequentialLookups()
+    {
+        var repository = new Repository();
+        var tools = new OrderTools(new OrderService(repository));
+        int calls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            calls++;
+            Assert.False(options!.AllowMultipleToolCalls);
+            Assert.Equal(calls == 1 ? ChatToolMode.RequireAny : ChatToolMode.Auto,
+                options.ToolMode ?? ChatToolMode.Auto);
+            var results = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().ToArray();
+            Assert.Equal(calls - 1, results.Length);
+            if (calls == 3)
+                return new(ChatRole.Assistant, "10248 Shipped, 10249 Pending");
+
+            var status = options.Tools!.OfType<AIFunction>().Single(t => t.Name == "GetOrderStatus");
+            return new(ChatRole.Assistant, [new FunctionCallContent($"call{calls}", status.Name,
+                new Dictionary<string, object?> { ["orderId"] = calls == 1 ? 10248 : 10249 })]);
+        });
+        var agent = CreateFactory(client, tools, Conversation()).CreateCustomerSupportAgent();
+        var session = await agent.CreateSessionAsync();
+        var options = new ChatClientAgentRunOptions(new ChatOptions
+        {
+            ToolMode = ChatToolMode.RequireAny,
+            AllowMultipleToolCalls = false
+        });
+
+        await agent.RunAsync("What is the status of orders 10248 and 10249?", session, options);
+
+        Assert.Equal(3, calls);
+        Assert.Equal(2, repository.Reads);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DistinguishesMissingOrderFromToolFailure(bool fail)
+    {
+        var repository = new Repository
+        {
+            ReadFailure = fail ? new InvalidOperationException("private diagnostic") : null
+        };
+        int calls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            if (++calls == 1)
+                return StatusRequest("call1", 999999);
+
+            var result = Assert.Single(messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>());
+            Assert.Equal("call1", result.CallId);
+            if (fail)
+            {
+                Assert.IsType<InvalidOperationException>(result.Exception);
+                Assert.False(string.IsNullOrWhiteSpace(result.Result?.ToString()));
+                Assert.DoesNotContain("private diagnostic", result.Result?.ToString());
+                return new(ChatRole.Assistant, "Status unavailable.");
+            }
+
+            Assert.Null(result.Exception);
+            Assert.Equal("Order not found", result.Result?.ToString());
+            return new(ChatRole.Assistant, "Order not found.");
+        });
+        var agent = CreateFactory(client, new OrderTools(new OrderService(repository)), Conversation())
+            .CreateCustomerSupportAgent();
+
+        await agent.RunAsync("Status of order 999999?", await agent.CreateSessionAsync());
+
+        Assert.Equal(2, calls);
+        Assert.Equal(1, repository.Reads);
+    }
+
+    [Fact]
+    public async Task LimitsRepeatedStatusRequests()
+    {
+        var repository = new Repository();
+        int calls = 0;
+        using var client = new ScriptedClient((options, messages) =>
+        {
+            calls++;
+            if (options!.Tools is { Count: > 0 })
+                return StatusRequest($"call{calls}", 10248);
+
+            return new(ChatRole.Assistant, "10248 Shipped");
+        });
+        var agent = CreateFactory(client, new OrderTools(new OrderService(repository)), Conversation())
+            .CreateCustomerSupportAgent();
+        var loop = agent.GetService<FunctionInvokingChatClient>();
+        Assert.NotNull(loop);
+        loop.MaximumIterationsPerRequest = 2;
+
+        var response = await agent.RunAsync("Status of order 10248?", await agent.CreateSessionAsync());
+
+        Assert.Equal("10248 Shipped", response.Text);
+        Assert.Equal(3, calls);
+        Assert.Equal(2, repository.Reads);
+    }
+
+    [Fact]
+    public async Task StopsImmediatelyWhenNoToolErrorsAreAllowed()
+    {
+        var repository = new Repository { ReadFailure = new InvalidOperationException("private diagnostic") };
+        using var client = new ScriptedClient((options, messages) => StatusRequest("call1", 10248));
+        var agent = CreateFactory(client, new OrderTools(new OrderService(repository)), Conversation())
+            .CreateCustomerSupportAgent();
+        var loop = agent.GetService<FunctionInvokingChatClient>();
+        Assert.NotNull(loop);
+        loop.MaximumConsecutiveErrorsPerRequest = 0;
+        var session = await agent.CreateSessionAsync();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => agent.RunAsync("Status of order 10248?", session));
+
+        Assert.Same(repository.ReadFailure, error);
+        Assert.Equal(1, repository.Reads);
+    }
+
+    private static ChatMessage StatusRequest(string callId, int orderId)
+        => new(ChatRole.Assistant, [new FunctionCallContent(callId, "GetOrderStatus",
+            new Dictionary<string, object?> { ["orderId"] = orderId })]);
 
     [Fact]
     public async Task KeepsOrderToolsAvailableWhenPolicySearchFails()

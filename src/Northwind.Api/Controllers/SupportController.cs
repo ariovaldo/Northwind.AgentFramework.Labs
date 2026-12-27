@@ -69,6 +69,18 @@ public sealed class SupportController : ControllerBase
         [FromBody] AskSupportRequest request,
         CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
 
+    [HttpPost("mcp/ollama/ask")]
+    public Task<ActionResult<AskSupportResponse>> AskMcpOllama(
+        [FromKeyedServices("Mcp")] ISupportInquiry agent,
+        [FromBody] AskSupportRequest request,
+        CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
+
+    [HttpPost("mcp/foundry/ask")]
+    public Task<ActionResult<AskSupportResponse>> AskMcpFoundry(
+        [FromKeyedServices("McpFoundry")] ISupportInquiry agent,
+        [FromBody] AskSupportRequest request,
+        CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
+
     [HttpPost("foundry/ask")]
     public Task<ActionResult<AskSupportResponse>> AskFoundry(
         [FromKeyedServices("Foundry")] ICustomerSupportAgent agent,
@@ -76,7 +88,7 @@ public sealed class SupportController : ControllerBase
         CancellationToken cancellationToken) => AskAsync(agent, request, cancellationToken);
 
     private async Task<ActionResult<AskSupportResponse>> AskAsync(
-        ICustomerSupportAgent agent,
+        ISupportInquiry agent,
         [FromBody] AskSupportRequest request,
         CancellationToken cancellationToken)
     {

@@ -99,6 +99,16 @@ public static class DependencyInjection
             sp.GetRequiredService<ChatClientMiddleware>(),
             sp.GetRequiredService<TextSearchProvider>()));
         services.AddScoped<ICustomerSupportAgent, OllamaCustomerSupportAgent>();
+        services.AddKeyedSingleton<HttpClient>("Mcp", (_, _) =>
+            new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            {
+                BaseAddress = new Uri(configuration["AI:Mcp:Endpoint"] ?? "http://127.0.0.1:5090/mcp")
+            });
+        services.AddKeyedScoped<ISupportInquiry>("Mcp", (sp, _) => new McpOrderInquiry(
+            sp.GetRequiredKeyedService<HttpClient>("Mcp"),
+            sp.GetRequiredService<SupportAgentFactory>(),
+            sp.GetRequiredService<SupportAgentSessions>(),
+            "McpOrderStatusAgent"));
 
         services.AddOptions<FoundryOptions>()
             .Bind(configuration.GetSection(FoundryOptions.SectionName))
@@ -127,6 +137,11 @@ public static class DependencyInjection
             sp.GetRequiredService<ChatClientMiddleware>(),
             sp.GetRequiredService<TextSearchProvider>()));
         services.AddKeyedScoped<ICustomerSupportAgent, FoundryCustomerSupportAgent>("Foundry");
+        services.AddKeyedScoped<ISupportInquiry>("McpFoundry", (sp, _) => new McpOrderInquiry(
+            sp.GetRequiredKeyedService<HttpClient>("Mcp"),
+            sp.GetRequiredKeyedService<SupportAgentFactory>("Foundry"),
+            sp.GetRequiredService<SupportAgentSessions>(),
+            "FoundryMcpOrderStatusAgent"));
         return services;
     }
 }

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup><Using Include="Xunit" /></ItemGroup>
   <ItemGroup>
+    <Compile Include="../Northwind.Infrastructure.Tests/ScriptedClient.cs" Link="ScriptedClient.cs" />
     <ProjectReference Include="../../src/Northwind.Api/Northwind.Api.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />

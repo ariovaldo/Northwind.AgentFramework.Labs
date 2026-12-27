@@ -5,6 +5,18 @@ GET {{host}}/api/orders/10248
 ### Unknown order
 GET {{host}}/api/orders/999999
 
+### MCP + Ollama (start Northwind.McpServer on port 5090 first)
+POST {{host}}/api/support/mcp/ollama/ask
+Content-Type: application/json
+
+{"message":"What is the status of order 10248?"}
+
+### MCP + Foundry (requires Azure and Northwind.McpServer, sends the question and tool results to Azure)
+POST {{host}}/api/support/mcp/foundry/ask
+Content-Type: application/json
+
+{"message":"What is the status of order 10250?"}
+
 ### Foundry (Azure sign-in required)
 # @name foundryStart
 POST {{host}}/api/support/foundry/ask

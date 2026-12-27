@@ -17,6 +17,21 @@ public sealed class SupportAgentFactory(
     TextSearchProvider? policies = null)
 {
     public AIAgent CreateCustomerSupportAgent(string name = "CustomerSupportAgent", bool includePolicies = true)
+        => Create(name, includePolicies, CustomerSupportInstructions.Default,
+        [
+            AIFunctionFactory.Create(orderTools.GetOrderStatusAsync),
+            AIFunctionFactory.Create(orderTools.GetRequestedDeliveryDateAsync),
+            AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync),
+            new ApprovalRequiredAIFunction(AIFunctionFactory.Create(orderTools.CancelOrderAsync))
+        ]);
+
+    internal AIAgent CreateMcpAgent(string name, AITool statusTool)
+        => Create(name, false,
+            "Only answer questions about Northwind order status. Ask for the order ID if missing. " +
+            "Use GetOrderStatus for each lookup. Never invent a status or infer delivery from shipment.",
+            [statusTool]);
+
+    private AIAgent Create(string name, bool includePolicies, string instructions, IList<AITool> tools)
     {
         var client = chatClient.AsBuilder()
             .UseOpenTelemetry(sourceName: Observability.DependencyInjection.ChatSource)
@@ -38,14 +53,8 @@ public sealed class SupportAgentFactory(
             }),
             ChatOptions = new ChatOptions
             {
-                Instructions = CustomerSupportInstructions.Default,
-                Tools =
-                [
-                    AIFunctionFactory.Create(orderTools.GetOrderStatusAsync),
-                    AIFunctionFactory.Create(orderTools.GetRequestedDeliveryDateAsync),
-                    AIFunctionFactory.Create(orderTools.GetOrderDetailsAsync),
-                    new ApprovalRequiredAIFunction(AIFunctionFactory.Create(orderTools.CancelOrderAsync))
-                ]
+                Instructions = instructions,
+                Tools = tools
             }
         }).AsBuilder()
             .UseOpenTelemetry(sourceName: Observability.DependencyInjection.AgentSource)
